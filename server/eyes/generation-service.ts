@@ -68,12 +68,15 @@ export function desktopRuntime(workspace: string): Runtime {
   const projects = [workspace];
   const store = new AgentStore(host.userData, projects);
   const { owner, machine } = host;
+  // Re-discover for execution. The same owner also cancels pending platform preparation on close.
+  const probeCodex = () => discoverCodex(store, { owner, machine, projects });
+  const probeAgy = () => discover(store, { owner, projects, name: 'agy', identity: host.agyIdentity });
   return {
     store, close: () => owner.close(),
     async tools() {
       const options: Options = { reader: [], writer: [] };
-      const codex = await discoverCodex(store, { owner, machine, projects });
-      const agy = await discover(store, { owner, projects, name: 'agy', identity: host.agyIdentity });
+      const codex = await probeCodex();
+      const agy = await probeAgy();
       function add(layer: keyof Options, tool: typeof agy, id: string, label: string) {
         if (tool.status === 'not_installed') return;
         let status: Tool['status'] = '不可用';
@@ -91,11 +94,11 @@ export function desktopRuntime(workspace: string): Runtime {
       return options;
     },
     async adapters(reader) {
-      const tool = await discoverCodex(store, { owner, machine, projects });
+      const tool = await probeCodex();
       if (!('key' in tool) || !tool.key) throw new Error('Codex unavailable');
       const codex = codexAdapters({ owner, tool, plan: 'pro' });
       if (reader === 'codex-vision') return { reader: codex.understanding, writer: codex.execution };
-      const agy = await discover(store, { owner, projects, name: 'agy', identity: host.agyIdentity });
+      const agy = await probeAgy();
       if (!('key' in agy) || !agy.key || agy.version !== '1.6.4') throw new Error('Antigravity unavailable');
       return { reader: agyUnderstanding(agy, owner), writer: codex.execution };
     },

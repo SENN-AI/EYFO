@@ -1,5 +1,6 @@
 import { type CliName, macCliResolver, windowsCliResolver, prepareWindowsResolver } from './cli';
-import { MacProcessOwner, WindowsProcessOwner } from './process';
+import { MacProcessOwner, WindowsProcessOwner, type ProcessOwner } from './process';
+import { lstatSync, realpathSync } from 'node:fs';
 import { mkdir, lstat } from 'node:fs/promises';
 import path from 'node:path';
 import type { UtilityProcess } from 'electron';
@@ -34,6 +35,27 @@ export async function projectPaths(workspace: string) {
     snapshot: path.join(root, 'snapshot.json'),
     preview: path.join(assets, 'preview.png'),
   };
+}
+
+// Resolve relative to this module, never the working directory or a project.
+// The bundled CJS entry is one level below app.asar (or the development root).
+export function bundledFontDir() {
+  const here = import.meta.dirname;
+  const root = path.basename(here) === 'dist-electron' ? path.dirname(here) : path.resolve(here, '../..');
+  const assets = path.basename(root) === 'app.asar' ? path.dirname(root) : path.join(root, 'assets');
+  const directory = path.join(assets, 'fonts');
+  if (!path.isAbsolute(here) || !lstatSync(assets).isDirectory() || !lstatSync(directory).isDirectory()
+    || path.relative(realpathSync.native(assets), realpathSync.native(directory)) !== 'fonts') {
+    throw new Error('Unsafe font directory');
+  }
+  for (const name of ['NotoSansSC-EYES.ttf', 'coverage.txt', 'LICENSE.txt']) {
+    const file = path.join(directory, name);
+    const info = lstatSync(file);
+    if (!info.isFile() || info.nlink !== 1 || path.relative(realpathSync.native(directory), realpathSync.native(file)) !== name) {
+      throw new Error('Unsafe font resource');
+    }
+  }
+  return directory;
 }
 
 export function rendererFile(pathname: string) {
@@ -88,9 +110,10 @@ export * from './cli';
 export * from './process';
 
 /** Await prepare() before passing the scoped resolver and owner to discovery. */
-export function createCliPlatform() {
+export function createCliPlatform(existing?: ProcessOwner) {
   if (process.platform === 'win32' && process.arch === 'x64') {
-    const owner = new WindowsProcessOwner();
+    if (existing && !(existing instanceof WindowsProcessOwner)) throw new Error('Unexpected CLI owner');
+    const owner = existing ?? new WindowsProcessOwner();
     const prepare = async (name: CliName, projects: readonly string[], path?: string, signal?: AbortSignal) => ({
       owner, resolver: await prepareWindowsResolver(name, projects, path,
         signal ? AbortSignal.any([signal, owner.signal]) : owner.signal),
@@ -98,7 +121,8 @@ export function createCliPlatform() {
     return { resolver: windowsCliResolver, owner, prepare };
   }
   if (process.platform === 'darwin' && process.arch === 'arm64') {
-    const pair = { resolver: macCliResolver, owner: new MacProcessOwner() };
+    if (existing && !(existing instanceof MacProcessOwner)) throw new Error('Unexpected CLI owner');
+    const pair = { resolver: macCliResolver, owner: existing ?? new MacProcessOwner() };
     return { ...pair, prepare: async () => pair };
   }
   throw new Error('Unsupported CLI platform');

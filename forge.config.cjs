@@ -1,9 +1,21 @@
+const { lstatSync, readdirSync } = require('node:fs')
+const { join } = require('node:path')
+
+// extraResource bypasses the ASAR ignore filter. Keep this directory closed to other files.
+const fonts = join(__dirname, 'assets', 'fonts')
+const expected = ['NotoSansSC-EYES.ttf', 'coverage.txt', 'LICENSE.txt']
+if (!lstatSync(fonts).isDirectory() || readdirSync(fonts).length !== expected.length ||
+    !expected.every(name => lstatSync(join(fonts, name)).isFile())) {
+  throw new Error('Unexpected bundled font resources')
+}
+
 /** @type {import('@electron-forge/shared-types').ForgeConfig} */
 module.exports = {
   packagerConfig: {
     name: 'EYES',
     executableName: 'EYES',
     appBundleId: 'ai.senn.eyes',
+    extraResource: [fonts],
     asar: { unpack: '**/node_modules/{sharp,@img}/**/*' },
     // Packager's default pruner bypasses ignore functions for module roots.
     // The JS graph is bundled, so copy only sharp and its runtime dependencies.
