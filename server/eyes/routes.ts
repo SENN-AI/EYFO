@@ -6,7 +6,7 @@ export const assetPath = `/api/local/assets/${projectId}/${executionId}/preview.
 export const thumbnailPath = `/api/local/boards/${projectId}/${boardId}/thumbnail.webp`;
 
 const reads = new Set([
-  '/api/eyes/candidates', '/api/local/health', '/api/local/package-development', '/api/local/package-registry/bootstrap',
+  '/api/eyes/library', '/api/eyes/candidates', '/api/local/health', '/api/local/package-development', '/api/local/package-registry/bootstrap',
   '/api/local/settings/execution', '/api/local/workflow-authoring', '/api/local/package-lifecycle/updates',
   '/api/local/plugin-foundation/profile', '/api/local/plugin-foundation/experience',
   '/api/local/plugin-foundation/settings', '/api/local/workspace', '/api/local/snapshot',
@@ -28,7 +28,7 @@ export function allowedRoute(method: string, url: URL): boolean {
     return false;
   }
   if (method === 'POST') {
-    return pathname === '/api/eyes/generation' || pathname === '/api/eyes/canvas' || pathname === '/api/eyes/inspect'
+    return pathname === '/api/eyes/export' || pathname === '/api/eyes/library' || pathname === '/api/eyes/generation' || pathname === '/api/eyes/canvas' || pathname === '/api/eyes/inspect'
       || pathname === '/api/eyes/image-check' || pathname === '/api/local/agent/runtime/turn';
   }
   if (method !== 'GET') return false;

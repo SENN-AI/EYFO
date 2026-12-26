@@ -1,11 +1,14 @@
 const { contextBridge, ipcRenderer } = require('electron')
 
 const version = () => ipcRenderer.invoke('eyes:version')
-contextBridge.exposeInMainWorld('eyes', Object.freeze({ version }))
+contextBridge.exposeInMainWorld('eyes', Object.freeze({
+  version, mac: process.platform === 'darwin',
+  reveal: name => ipcRenderer.invoke('eyes:reveal', name),
+}))
 
 ipcRenderer.on('eyes:edit', (_event, command) => {
-  if (!['undo', 'redo', 'selectAll'].includes(command)) return
-  if (document.activeElement?.matches('input,textarea,[contenteditable=true]')) {
+  if (!['undo', 'redo', 'selectAll', 'export'].includes(command)) return
+  if (command !== 'export' && document.activeElement?.matches('input,textarea,[contenteditable=true]')) {
     document.execCommand(command)
   } else {
     window.dispatchEvent(new CustomEvent('eyes-edit', { detail: command }))

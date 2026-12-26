@@ -79,6 +79,7 @@ jobs:
           fi
       - run: npm run typecheck
       - run: npm run build
+      - run: npm run eyes:t06:test
       - run: npm run host-kit:test
       - run: npm run workspace-shell-v0:test
       - run: npm run execution-output-selection-v0:test

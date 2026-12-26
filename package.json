@@ -171,6 +171,7 @@
     "eyes:t26:test": "tsc -p desktop && node --import tsx --test --test-concurrency=1 tests/eyes/t26-win-cli-a37.test.mjs tests/eyes/t26-win-process-a38.test.mjs",
     "eyes:t25:test": "npm run eyes:a08:test && node --test tests/eyes/t25-win-packaged.test.mjs",
     "eyes:t02:test": "node --test tests/eyes/t02-service-boundary.test.mjs",
+    "eyes:t06:test": "node --import tsx --test tests/eyes/t06-a09-workbench.test.mjs",
     "eyes:t05:offline:test": "node --import tsx --test tests/eyes/t05-*.test.mjs",
     "eyes:t04:test": "tsc -p desktop && node --import tsx --test tests/eyes/t04-*.test.mjs",
     "desktop:package:mac": "electron-forge package --platform=darwin --arch=arm64",

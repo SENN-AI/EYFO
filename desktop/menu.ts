@@ -25,7 +25,7 @@ export function installEditMenu(contents: WebContents) {
   contents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown' || input.isComposing) return;
     const command = shortcut(input);
-    if (!command) return;
+    if (!command || input.meta !== (process.platform === 'darwin')) return;
     event.preventDefault();
     if (!input.isAutoRepeat) run(command);
   });

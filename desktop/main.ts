@@ -1,9 +1,10 @@
+import { exportFolder, exportFile } from './platform/exports';
 import { installEditMenu } from './menu';
 import { setTimeout as delay } from 'node:timers/promises';
 import { connectAuthority } from './session';
 import { lstat, mkdir } from 'node:fs/promises';
 import { publishOnce } from '../server/eyes/atomic-file';
-import { app, BrowserWindow, ipcMain, screen, session, utilityProcess, type UtilityProcess } from 'electron';
+import { app, BrowserWindow, ipcMain, shell, screen, session, utilityProcess, type UtilityProcess } from 'electron';
 import { desktopPaths, hasIsolatedPath, serviceEnvironment, stopService } from './platform';
 import { allowedRoute, projectId, sessionHeader } from '../server/eyes/routes';
 
@@ -118,6 +119,13 @@ async function start() {
     return !quitting && !contents.isDestroyed() && event.sender === contents
       && event.senderFrame === contents.mainFrame && event.senderFrame.url === home;
   }
+  ipcMain.handle('eyes:reveal', async (event, name) => {
+    if (!trusted(event)) throw new Error('Forbidden');
+    const file = exportFile(paths.workspace, name);
+    if (!(await lstat(exportFolder(paths.workspace))).isDirectory() || !(await lstat(file)).isFile()
+      || !trusted(event)) throw new Error('Forbidden');
+    shell.showItemInFolder(file);
+  });
   ipcMain.handle('eyes:version', event => {
     if (!trusted(event)) throw new Error('Forbidden');
     return app.getVersion();

@@ -1,4 +1,7 @@
-import { generationService, type Runtime } from './generation-service';
+import { openLibrary } from './library';
+import { exportPng } from './export';
+import { z } from 'zod';
+import { type Runtime } from './generation-service';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { publishExecutionEvent } from '../execution-events';
@@ -11,7 +14,7 @@ import sharp from 'sharp';
 import { withSnapshotDigest } from '../../src/core/installedRuntimeRegistry';
 import { rendererFile } from '../../desktop/platform';
 import { handleLocalRead, sendJson, writeNdjson } from './local-api';
-import { canvasEdit, openProject } from './project';
+import { canvasEdit } from './project';
 import { allowedRoute, boardId, executionId, projectId, sessionHeader, staticType } from './routes';
 
 function validSource(req: IncomingMessage, origin: string, document: boolean) {
@@ -41,8 +44,7 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
   if (workspace !== process.env.EYES_WORKSPACE_ROOT) {
     throw new Error('Invalid service configuration');
   }
-  const project = await openProject(workspace);
-  const generation = generationService(workspace, project, runtime);
+  const library = await openLibrary(workspace, runtime);
   // No plugin loading, external tools or model discovery during shell startup.
   const bootstrap = {
     snapshot: withSnapshotDigest({
@@ -69,55 +71,69 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
       || req.headers['x-eyes-project'] !== projectId) {
       return sendJson(res, { error: 'Forbidden' }, 403);
     }
+    if (url.pathname === '/api/eyes/library' && req.method === 'GET') return sendJson(res, await library.list());
+    const { project, generation } = library.current;
     if (req.method === 'POST') {
       const canvas = url.pathname === '/api/eyes/canvas';
       const generating = url.pathname === '/api/eyes/generation';
-      const command = await scopedCommand(req, canvas ? 25 * 1024 * 1024 : generating ? 8192 : 1024);
-      if (!command) return sendJson(res, { error: 'Forbidden' }, 403);
+      const payload = await scopedCommand(req, canvas ? 25 * 1024 * 1024 : generating ? 8192 : 1024);
+      if (!payload) return sendJson(res, { error: 'Forbidden' }, 403);
       if (!credential.active()) return sendJson(res, { error: 'Unauthorized' }, 401);
-      if (generating) return sendJson(res, await generation.handle(command, credential.active));
-      if (canvas) {
-        if (Object.keys(command).length !== 4 || typeof command.version !== 'string') throw new Error('invalid edit');
-        const action = canvasEdit.parse(command.action);
-        const result = await project.apply(command.version, action, credential.active);
-        return sendJson(res, action.kind === 'move' ? { version: result.board.updatedAt } : result);
+      const { sheet, ...command } = payload;
+      if (url.pathname === '/api/eyes/library') {
+        return sendJson(res, await library.change(sheet, command, credential.active));
       }
-      if (url.pathname === '/api/eyes/inspect') {
-        if (inspecting || Object.keys(command).length !== 3 || command.operation !== 'inspect') throw new Error('busy');
-        inspecting = true;
-        try {
-          const { assets } = await project.snapshot();
-          res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
-          publishExecutionEvent(executionId, { type: 'execution.started' });
-          writeNdjson(res, { text: '正在检查本地素材' });
-          for (const [index, asset] of assets.entries()) {
-            if (res.destroyed || !credential.active()) return res.end();
-            const bytes = await project.readAsset(asset.assetId, false);
-            if (createHash('sha256').update(bytes).digest('hex') !== (asset as { sha256?: string }).sha256) {
-              throw new Error('content changed');
-            }
-            const { width, height } = await sharp(bytes).metadata();
-            writeNdjson(res, { text: '原图 ' + (index + 1) + ' · ' + width + ' × ' + height });
-            publishExecutionEvent(executionId, {
-              type: 'execution.progress', current: index + 1, total: assets.length, phase: 'result_importing',
-            });
-            // Pace the offline rehearsal so both streams remain visible during editing.
-            await delay(150);
-          }
-          writeNdjson(res, { text: '本地检查完成 · ' + assets.length + ' 张', done: true });
-          return res.end();
-        } finally {
-          inspecting = false;
+      return library.run(sheet, generating && command.operation === 'status', async () => {
+        if (library.current.project !== project) throw new Error('Changed sheet');
+        if (url.pathname === '/api/eyes/export') {
+          const { version, target } = z.strictObject({ projectId: z.literal(projectId), boardId: z.literal(boardId),
+            version: z.string(), target: z.enum(['canvas', 'adopted']) }).parse(command);
+          return sendJson(res, await exportPng(workspace, project, generation.image, version, target, credential.active));
         }
-      }
-      if (command.operation !== 'image-check' || Object.keys(command).length !== 3) throw new Error('invalid operation');
-      if (url.pathname === '/api/eyes/image-check') return sendJson(res, await project.checkImage());
-      const image = project.image();
-      res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
-      writeNdjson(res, { type: 'event', event: { stage: 'inspect' } });
-      const { width, height, format } = await sharp(image).metadata();
-      writeNdjson(res, { type: 'result', result: { text: `${format} ${width}×${height}` } });
-      return res.end();
+        if (generating) return sendJson(res, await generation.handle(command, credential.active));
+        if (canvas) {
+          if (Object.keys(command).length !== 4 || typeof command.version !== 'string') throw new Error('invalid edit');
+          const action = canvasEdit.parse(command.action);
+          const result = await project.apply(command.version, action, credential.active);
+          return sendJson(res, action.kind === 'move' ? { version: result.board.updatedAt } : result);
+        }
+        if (url.pathname === '/api/eyes/inspect') {
+          if (inspecting || Object.keys(command).length !== 3 || command.operation !== 'inspect') throw new Error('busy');
+          inspecting = true;
+          try {
+            const { assets } = await project.snapshot();
+            res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+            publishExecutionEvent(executionId, { type: 'execution.started' });
+            writeNdjson(res, { text: '正在检查本地素材' });
+            for (const [index, asset] of assets.entries()) {
+              if (res.destroyed || !credential.active()) return res.end();
+              const bytes = await project.readAsset(asset.assetId, false);
+              if (createHash('sha256').update(bytes).digest('hex') !== (asset as { sha256?: string }).sha256) {
+                throw new Error('content changed');
+              }
+              const { width, height } = await sharp(bytes).metadata();
+              writeNdjson(res, { text: '原图 ' + (index + 1) + ' · ' + width + ' × ' + height });
+              publishExecutionEvent(executionId, {
+                type: 'execution.progress', current: index + 1, total: assets.length, phase: 'result_importing',
+              });
+              // Pace the offline rehearsal so both streams remain visible during editing.
+              await delay(150);
+            }
+            writeNdjson(res, { text: '本地检查完成 · ' + assets.length + ' 张', done: true });
+            return res.end();
+          } finally {
+            inspecting = false;
+          }
+        }
+        if (command.operation !== 'image-check' || Object.keys(command).length !== 3) throw new Error('invalid operation');
+        if (url.pathname === '/api/eyes/image-check') return sendJson(res, await project.checkImage());
+        const image = project.image();
+        res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+        writeNdjson(res, { type: 'event', event: { stage: 'inspect' } });
+        const { width, height, format } = await sharp(image).metadata();
+        writeNdjson(res, { type: 'result', result: { text: `${format} ${width}×${height}` } });
+        return res.end();
+      });
     }
     if (url.pathname === '/api/eyes/candidates') return sendJson(res, await project.candidates());
     if (url.pathname.startsWith('/api/eyes/candidates/')) {
@@ -183,10 +199,10 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
   if (!address || typeof address === 'string') throw new Error('No listener');
   origin = `http://127.0.0.1:${address.port}`;
   return {
-    submitCandidate: project.submitCandidate,
+    get submitCandidate() { return library.current.project.submitCandidate; },
     port: address.port, expiresAt: session.expiresAt, rotate: session.rotate,
     close(done: () => void) {
-      const stopped = generation.close();
+      const stopped = library.current.generation.close();
       server.close(() => { void stopped.then(done, done); });
       session.close();
       // Bound idle keep-alives and stalled/incomplete requests during quit.

@@ -14,7 +14,7 @@ export function compositionGuard() {
 
 export const commands = {
   undo: ['撤销', 'Z'], redo: ['重做', 'Shift+Z'], copy: ['复制', 'C'],
-  paste: ['粘贴', 'V'], selectAll: ['全选', 'A'],
+  paste: ['粘贴', 'V'], selectAll: ['全选', 'A'], export: ['导出', 'E'],
 } as const;
 export type Command = keyof typeof commands;
 
@@ -24,4 +24,13 @@ export function shortcut(input: {
   if (input.meta === input.control || input.alt) return;
   const chord = (input.shift ? 'Shift+' : '') + input.key.toUpperCase();
   return (Object.keys(commands) as Command[]).find(key => commands[key][1] === chord);
+}
+
+export function shortcutLabel(command: Command, mac: boolean) {
+  const chord = commands[command][1];
+  return mac ? '⌘' + chord.replace('Shift+', '⇧') : 'Ctrl+' + chord;
+}
+export function keyIntent(event: Pick<KeyboardEvent, 'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'key' | 'isComposing' | 'repeat'>, mac: boolean) {
+  if (event.isComposing || event.repeat || event.metaKey !== mac) return;
+  return shortcut({ key: event.key, meta: event.metaKey, control: event.ctrlKey, shift: event.shiftKey, alt: event.altKey });
 }

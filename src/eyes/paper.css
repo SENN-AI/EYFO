@@ -3,15 +3,21 @@
   --eyes-paper-chrome: #111114;
   --eyes-paper-surface: #17171B;
   --eyes-paper-elevated: #1F1F24;
-  --eyes-hairline: rgb(255 255 255 / 7%);
+  --eyes-hairline: rgba(255,255,255,0.07);
   --eyes-ink-primary: #F2F0EB;
   --eyes-ink-secondary: #9A9892;
   --eyes-ink-muted: #63615C;
+  --line: 1px solid var(--eyes-hairline);
+  --surface: var(--eyes-paper-surface);
+  --raised: var(--eyes-paper-elevated);
+  --chrome: var(--eyes-paper-chrome);
+  --ink: var(--eyes-ink-primary);
+  --dim: var(--eyes-ink-secondary);
   color-scheme: dark;
   position: fixed;
   inset: 0;
   display: grid;
-  grid-template-rows: 56px minmax(0, 1fr);
+  grid-template-rows: 42px minmax(0, 1fr);
   color: var(--eyes-ink-primary);
   font-size: 13px;
   background: var(--eyes-paper-canvas);
@@ -26,73 +32,114 @@
   background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='128' height='128'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.88' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Cpath fill='white' filter='url(%23n)' d='M0 0h128v128H0z'/%3E%3C/svg%3E");
 }
 .eyes-desk .react-flow { background: transparent; }
-.eyes-top, .eyes-view, .eyes-compose, .eyes-desk button {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.eyes-desk :is(button, input, textarea, select) {
+  font: inherit; color: inherit; background: transparent; border: 0; min-width: 0;
 }
-.eyes-top {
-  position: relative;
-  padding: 0 20px;
-  border-bottom: 1px solid var(--eyes-hairline);
-  background: var(--eyes-paper-chrome);
+.eyes-desk :is(button, select) { cursor: pointer; }
+.eyes-desk :is(button, header, .eyes-tabs, .eyes-tabs > div, .eyes-boards, .eyes-view, .eyes-compose, .eyes-idea, output) {
+  display: flex; align-items: center; gap: 7px;
 }
-.eyes-top b { letter-spacing: .19em; font-size: 15px; margin-right: 20px; }
-.eyes-top span:nth-of-type(2) { margin-left: auto; margin-right: 8px; }
-.eyes-desk button {
-  padding: 8px 12px;
-  border-radius: 9px;
-  cursor: pointer;
-  border: 1px solid var(--eyes-hairline);
-  color: inherit;
-  background: var(--eyes-paper-surface);
-  font: inherit;
+.eyes-desk button { padding: 8px; border-radius: 8px; justify-content: center; white-space: nowrap; }
+.eyes-desk button:is(:hover, [aria-pressed=true]), .eyes-tabs > div[data-active=true] {
+  background-color: var(--raised); color: var(--ink);
 }
-.eyes-desk button:hover { border-color: rgb(255 255 255 / 25%); }
-.eyes-desk button:disabled { opacity: .5; cursor: default; }
-.eyes-desk .eyes-primary { background: var(--eyes-ink-primary); color: var(--eyes-paper-chrome); font-weight: 600; }
-.eyes-card, .eyes-view, .eyes-compose {
-  background: var(--eyes-paper-surface);
-  border: 1px solid var(--eyes-hairline);
-  border-radius: 12px;
+.eyes-desk button:disabled { opacity: .48; cursor: default; }
+.eyes-desk .eyes-export:disabled { opacity: .85; }
+.eyes-desk button.eyes-primary, .eyes-start i {
+  background: var(--ink); color: var(--chrome); font-weight: 600; border-radius: 10px;
 }
-.eyes-card { position: relative; width: 100%; height: 100%; }
-.eyes-card header {
-  position: absolute;
-  inset: -24px 1px auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  white-space: nowrap;
+.eyes-desk button.eyes-primary:hover { background: white; }
+.eyes-desk input { flex: 1; outline: none; }
+.eyes-desk :is(small, p, nav, input::placeholder) { color: var(--dim); }
+.eyes-desk small { white-space: nowrap; font-size: 11px; font-variant-numeric: tabular-nums; }
+.eyes-desk header { justify-content: space-between; }
+.eyes-tabs, .eyes-top {
+  background: var(--chrome); border-bottom: var(--line); padding: 0 14px; position: relative;
 }
-.eyes-card header span { text-overflow: ellipsis; overflow: hidden; }
-.eyes-card small, .eyes-view { font-variant-numeric: tabular-nums; }
-.eyes-desk small, .eyes-top span, .eyes-empty { color: var(--eyes-ink-secondary); }
-.eyes-card img { display: block; width: 100%; height: 100%; object-fit: contain; border-radius: inherit; }
-.eyes-card p { padding: 14px; margin: 0; height: 100%; overflow: auto; overflow-wrap: anywhere; line-height: 1.6; }
-.selected .eyes-card { outline: 2px solid rgb(244 242 236 / 55%); }
-.eyes-empty { position: absolute; top: 46%; width: 100%; text-align: center; pointer-events: none; }
-.eyes-view, .eyes-compose { position: absolute; bottom: 24px; padding: 6px; }
-.eyes-view { left: 20px; }
-.eyes-view button { padding: 7px; border-color: transparent; }
+.eyes-tabs, .eyes-boards { overflow-x: auto; scrollbar-width: none; }
+.eyes-tabs > div, .eyes-tabs > button { flex: none; }
+.eyes-tabs > div { border-radius: 9px; padding: 0 3px; }
+.eyes-tabs strong { color: var(--ink); letter-spacing: .19em; margin: 0 12px 0 6px; }
+.eyes-desk .eyes-top { height: 54px; justify-content: flex-start; gap: 3px; padding-right: 258px; }
+.eyes-top b { border-right: var(--line); padding: 0 16px 0 6px; margin-right: 9px; white-space: nowrap; }
+.eyes-work { grid-area: 2 / 1; position: relative; display: grid; grid-template-rows: 54px minmax(0, 1fr); min-width: 0; }
+.eyes-work > .react-flow { grid-area: 2 / 1; }
+.eyes-work > .eyes-export, .eyes-work > .eyes-picker { position: absolute; top: 10px; height: 34px; padding: 0 15px; }
+.eyes-work > .eyes-picker { right: 116px; border: var(--line); background: var(--surface); }
+.eyes-export { right: 18px; }
+.eyes-rail, .eyes-view, .eyes-compose, .eyes-float, .eyes-idea, .eyes-desk output:not(:empty) {
+  position: absolute; background: var(--surface); border: var(--line); border-radius: 15px;
+  padding: 6px; box-shadow: 0 10px 28px #05050752; z-index: 4;
+}
+.eyes-rail { top: 50%; transform: translateY(-50%); left: 14px; padding: 4px; }
+.eyes-rail button { flex-direction: column; width: 44px; font-size: 10px; gap: 4px; padding: 10px 0; }
+.eyes-rail button:last-child { border-top: var(--line); border-radius: 0 0 9px 9px; }
+.eyes-float { z-index: 7; padding: 14px; overflow: auto; }
+.eyes-drawer { left: 78px; top: 74px; width: 235px; max-height: calc(100% - 168px); }
+.eyes-target { right: 16px; top: 50px; }
+.eyes-float > button { width: 100%; justify-content: flex-start; overflow: hidden; }
+.eyes-float img { width: 28px; height: 28px; object-fit: contain; }
+.eyes-key { display: flex; justify-content: space-between; margin: 10px 0; }
+.eyes-key kbd { color: var(--dim); }
+.eyes-empty {
+  position: absolute; top: 44%; left: 50%; transform: translateX(-50%); display: grid; justify-items: center;
+  gap: 12px; color: var(--dim); pointer-events: none; font-size: 15px; letter-spacing: .04em;
+}
+.eyes-view { bottom: 20px; left: 16px; gap: 1px; }
+.eyes-view select { padding: 0 2px 0 8px; border-left: var(--line); font-variant-numeric: tabular-nums; }
 .eyes-compose {
-  width: min(500px, 100% - 240px);
-  right: max(24px, 50% - 250px);
-  border-radius: 18px;
-  background: var(--eyes-paper-elevated);
+  width: min(560px, 100% - 245px); right: max(18px, 50% - 280px); bottom: 20px;
+  border-radius: 19px; background: var(--raised); padding: 10px; gap: 3px;
 }
-@media (max-width: 950px) { .eyes-compose { right: 20px; } }
-.eyes-compose input {
-  flex: 1;
-  min-width: 0;
-  border: none;
-  background: transparent;
-  color: inherit;
-  padding: 0 12px;
-  font: inherit;
-  outline: none;
+.eyes-compose input { padding: 0 12px; font-size: 14px; }
+.eyes-compose > button:not(.eyes-primary) { color: var(--dim); }
+.eyes-compose > button[aria-pressed=true] { background: #38383d; color: var(--ink); }
+.eyes-desk :is(.eyes-compose,.eyes-idea):focus-within { border-color: rgb(244 242 236 / 42%); }
+.eyes-desk output { position: absolute; }
+.eyes-desk output:not(:empty) { top: 104px; left: 50%; transform: translateX(-50%); padding-left: 16px; z-index: 12; }
+.eyes-card { position: relative; width: 100%; height: 100%; border: var(--line); background: var(--surface); border-radius: 12px; }
+.eyes-card header { position: absolute; inset: -25px 1px auto; white-space: nowrap; font-size: 12px; }
+.eyes-card header span { text-overflow: ellipsis; overflow: hidden; }
+.eyes-card header small { margin-left: auto; }
+.eyes-card img { display: block; width: 100%; height: 100%; object-fit: contain; border-radius: inherit; }
+.eyes-card :is(p,textarea) {
+  display: block; width: 100%; padding: 14px; margin: 0; height: 100%; overflow: auto; overflow-wrap: anywhere;
+  white-space: pre-wrap; line-height: 1.45; font-size: 14px; color: var(--ink); resize: none; border-radius: inherit;
 }
-.eyes-compose:focus-within { border-color: rgb(244 242 236 / 42%); }
-.eyes-compose .eyes-primary { padding: 8px; border-radius: 12px; }
-.eyes-compose output { position: absolute; bottom: 112%; left: 10px; background: var(--eyes-paper-canvas); }
+.selected .eyes-card { outline: 2px solid rgb(244 242 236 / 42%); }
+.eyes-tag, .eyes-count { position: absolute; top: 9px; left: 9px; padding: 4px 9px; background: #111114d9; border-radius: 20px; font-size: 11px; }
+.eyes-count { left: auto; right: 9px; }
+.eyes-home { grid-area: 2 / 1; display: grid; grid-template-columns: 166px minmax(0, 1fr); min-height: 0; position: relative; }
+.eyes-home nav { padding: 28px 12px; background: var(--chrome); border-right: var(--line); }
+.eyes-home nav button { justify-content: flex-start; width: 100%; gap: 13px; margin-bottom: 6px; padding: 12px 16px; }
+.eyes-library { overflow: auto; padding: clamp(28px, 7vh, 80px) 6vw; }
+.eyes-library > div { max-width: 1140px; margin: auto; }
+.eyes-start { display: grid; grid-template-columns: 1.85fr 1fr; gap: 18px; }
+.eyes-dots, .eyes-desk button.eyes-dots { background-image: radial-gradient(#ffffff18 .9px, transparent 1px); background-size: 16px 16px; }
+
+.eyes-start button, .eyes-grid button > div {
+  display: flex; background-color: var(--surface); border: var(--line); border-radius: 19px;
+  height: clamp(155px, 26vh, 275px); flex-direction: column; gap: 16px; font-size: 15px;
+}
+.eyes-start button:hover, .eyes-grid button:hover > div { border-color: rgb(255 255 255 / 14%); }
+.eyes-start i { width: 50px; height: 50px; display: grid; place-content: center; border-radius: 15px; }
+.eyes-idea { position: relative; margin: 22px 0 46px; padding: 10px; background: var(--raised); font-size: 14px; border-radius: 18px; }
+.eyes-library h2 { font-size: 16px; font-weight: 550; }
+.eyes-library label { display: flex; align-items: center; gap: 6px; width: 184px; padding: 8px 12px; border: var(--line); border-radius: 10px; color: var(--dim); }
+.eyes-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(188px, 1fr)); gap: 24px 16px; margin-top: 16px; }
+.eyes-grid button { flex-direction: column; align-items: flex-start; padding: 0; overflow: hidden; }
+.eyes-grid button > div { width: 100%; height: 145px; align-items: center; justify-content: center; border-radius: 13px; color: var(--dim); }
+.eyes-grid img { width: 100%; height: 143px; object-fit: contain; border-radius: 13px; }
+.eyes-grid b { font-weight: 500; margin-top: 5px; }
+@media (max-width: 1010px) { .eyes-compose { right: 18px; } }
+@media (max-width: 760px) {
+  .eyes-home { grid-template-columns: 128px minmax(0, 1fr); }
+  .eyes-home nav button { padding: 12px 4px; }
+  .eyes-start { grid-template-columns: 1.3fr 1fr; }
+  .eyes-library { padding: 24px; }
+}
+@media (max-height: 580px) {
+  .eyes-rail { top: 58px; transform: none; }
+  .eyes-rail button { padding: 5px 0; }
+  .eyes-empty { top: 36%; }
+}
