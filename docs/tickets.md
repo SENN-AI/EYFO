@@ -15,7 +15,7 @@
 | 05 | [#6](https://github.com/SENN-AI/EYFO/issues/6) | [M0][T04] 拆分双层 Agent 能力发现、本机真生图后端绑定与进程回收 | #4 | done (`63a9d18`) |
 | 06 | [#7](https://github.com/SENN-AI/EYFO/issues/7) | [M0][T05] 打通 Mac 独立应用首次跨层真实出图、回看、采纳与基础故障防护 | #5, #6 | in-progress |
 | 07 | [#8](https://github.com/SENN-AI/EYFO/issues/8) | [M0][T25] 构建 Windows x64 生产应用目录与离线打包自检 | #4, #3 | done (`ee78ad1`) |
-| 08 | [#9](https://github.com/SENN-AI/EYFO/issues/9) | [M0][T26] 适配 Windows 本机可信 CLI 入口、安全传参与进程树回收 | #6, #8 | in-progress |
+| 08 | [#9](https://github.com/SENN-AI/EYFO/issues/9) | [M0][T26] 适配 Windows 本机可信 CLI 入口、安全传参与进程树回收 | #6, #8 | done (`069e6d3`) |
 
 ## M1：Mac 内测 + Windows 真机实测 + 跨端往返首版（M0 复估获准后启动）
 
