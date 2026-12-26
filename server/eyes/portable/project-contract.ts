@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
+import { DOMParser, onWarningStopParsing, type Element as XmlElement } from '@xmldom/xmldom';
 import sharp from 'sharp';
 import { z } from 'zod';
 import { designSchema, hash, id } from './font-guard';
@@ -151,14 +152,67 @@ export function loadManifest(bytes: Buffer) {
 
 const c2paUuid = Buffer.from('6332706100110010800000aa00389b71', 'hex');
 
+function checkC2paKey(key: string) {
+  check(!sensitiveKey.test(key.normalize('NFKC').replace(/[^a-z0-9]/gi, '')), 'private_data');
+}
+
+const privatePath = /(?:file:|[a-z]:(?:\\|\/(?!\/))|\\\\[\w.-]+\\|~\/|\/(?:Users|home|root|private|var|tmp|etc|Volumes|Applications|Library|System)\/)/i;
+const absolutePath = /(?:^|[\s"'(])\/(?!\/)/;
+
+// Only the path of a parsed web URL is exempt from local-path matching.
+// Never resolve the host or load a linked resource.
+function checkWebUri(raw: string) {
+  try {
+    const url = new URL(raw);
+    const decoded = decodeURIComponent(raw).normalize('NFKC');
+    check(url.hostname && !url.username && !url.password && !/file:/i.test(decoded) && !secret.test(decoded), 'private_data');
+    for (const [key, value] of url.searchParams) {
+      checkC2paKey(key);
+      check(!secret.test(value) && !privatePath.test(value) && !absolutePath.test(value), 'private_data');
+    }
+    const fragment = decodeURIComponent(url.hash.slice(1));
+    check(!privatePath.test(fragment) && !absolutePath.test(fragment), 'private_data');
+    return ' ';
+  } catch { throw new PortableError('private_data'); }
+}
+
 // Provenance may contain public URIs and self#jumbf links. Apply the project
 // secret rules without treating those links as local paths or canvas copy.
-function scanC2paText(value: string) {
+function scanC2paText(value: string, structured = true) {
   const text = value.normalize('NFKC').replace(/\\\//g, '/');
-  const local = /(?:file:|[a-z]:(?:\\|\/(?!\/))|\\\\[\w.-]+\\|~\/|\/(?:Users|home|root|private|var|tmp|etc|Volumes|Applications|Library|System)\/)/i;
-  check(!secret.test(text) && !local.test(text), 'private_data');
+  const outside = text.replace(/https?:\/\/[^\s<>"'\\\x00-\x1f]+/gi, checkWebUri);
+  check(!secret.test(text) && !privatePath.test(outside) && !(structured && absolutePath.test(outside)), 'private_data');
   for (const [, key] of text.matchAll(/\b([\w.-]{1,128})["']?\s*[:=]/g)) {
-    check(!sensitiveKey.test(key.replace(/[^a-z0-9]/gi, '')), 'private_data');
+    checkC2paKey(key);
+  }
+}
+
+function scanC2paXml(payload: Buffer) {
+  function visit(element: XmlElement, depth: number) {
+    check(depth < 64, 'private_metadata');
+    checkC2paKey(element.localName ?? element.nodeName);
+    for (let i = 0; i < element.attributes.length; i++) {
+      const attribute = element.attributes.item(i)!;
+      checkC2paKey(attribute.localName ?? attribute.nodeName);
+      scanC2paText(attribute.value);
+    }
+    for (let child = element.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 1) visit(child as XmlElement, depth + 1);
+      else if (child.nodeValue) scanC2paText(child.nodeValue);
+    }
+  }
+  try {
+    const text = new TextDecoder('utf8', { fatal: true }).decode(payload);
+    check(!/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(text), 'private_data');
+    const parser = new DOMParser({ onError: onWarningStopParsing });
+    const doc = parser.parseFromString(text, 'application/xml');
+    check(doc.documentElement && !doc.doctype, 'private_data');
+    visit(doc.documentElement, 0);
+    // A comment or CDATA boundary must not split a secret into harmless pieces.
+    scanC2paText(doc.documentElement.textContent ?? '');
+  } catch {
+    // Parser diagnostics can include the private source. Never propagate them.
+    throw new PortableError('private_data');
   }
 }
 
@@ -181,7 +235,8 @@ function scanC2paChildren(data: Buffer, depth = 0) {
     const payload = data.subarray(offset + header, offset + size);
     if (type === 'jumb') scanC2paChildren(payload, depth + 1);
     else {
-      scanC2paText(payload.toString('utf8'));
+      scanC2paText(payload.toString('utf8'), false);
+      if (type === 'xml ') scanC2paXml(payload);
       // Decode escaped keys/values and reject duplicate keys as in project JSON.
       if (type === 'json') parseDocument(payload, scanC2paText);
     }
@@ -207,22 +262,23 @@ function checkC2paBox(data: Buffer) {
 function checkEnvelope(bytes: Buffer, format: string, preview: boolean) {
   if (format === 'png') {
     let offset = 8;
-    let c2paChunks = 0;
+    let provenance: { start: number; end: number } | undefined;
     const allowed = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'sRGB', 'gAMA', 'pHYs', 'cHRM', 'bKGD', 'sBIT']);
     while (offset + 12 <= bytes.length) {
       const length = bytes.readUInt32BE(offset);
       const type = bytes.toString('latin1', offset + 4, offset + 8);
       check(offset + 12 + length <= bytes.length, 'invalid_image');
       if (type === 'caBX') {
-        check(!preview && ++c2paChunks === 1, 'private_metadata');
-        checkC2paBox(bytes.subarray(offset + 8, offset + 8 + length));
+        check(!preview && !provenance, 'private_metadata');
+        provenance = { start: offset + 8, end: offset + 8 + length };
+        checkC2paBox(bytes.subarray(provenance.start, provenance.end));
       } else {
         check(allowed.has(type), 'private_metadata');
       }
       offset += 12 + length;
       if (type === 'IEND') {
         check(offset === bytes.length, 'unexpected_payload');
-        return;
+        return provenance;
       }
     }
     throw new PortableError('invalid_image');
@@ -252,9 +308,14 @@ async function verifyRaster(bytes: Buffer, preview: boolean) {
     const meta = await image.metadata();
     check((preview ? meta.format === 'png' : ['png', 'jpeg', 'webp'].includes(meta.format ?? '')) &&
       (meta.pages ?? 1) === 1, 'invalid_image');
-    checkEnvelope(bytes, meta.format!, preview);
+    const provenance = checkEnvelope(bytes, meta.format!, preview);
     check(!meta.exif && !meta.xmp && !meta.iptc && !meta.comments?.length, 'private_metadata');
-    check(!/\/Users\/|[a-z]:\\\w+\\|Bearer [a-z0-9_-]{5,}|(?:api_key|access_token|password|authorization)\s*[:=]/i.test(bytes.toString('latin1')), 'private_data');
+    // The checked caBX payload has URI context. Keep the raw guard on every
+    // other byte, including the PNG chunk header and CRC.
+    const parts = provenance ? [bytes.subarray(0, provenance.start), bytes.subarray(provenance.end)] : [bytes];
+    for (const part of parts) {
+      check(!/\/Users\/|[a-z]:\\\w+\\|Bearer [a-z0-9_-]{5,}|(?:api_key|access_token|password|authorization)\s*[:=]/i.test(part.toString('latin1')), 'private_data');
+    }
     await image.resize(1, 1).raw().toBuffer();
   } catch (error) {
     if (error instanceof PortableError) throw error;

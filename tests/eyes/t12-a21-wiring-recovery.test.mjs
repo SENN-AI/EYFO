@@ -2369,3 +2369,69 @@ test('Review | C2PA child text and nested JSON apply secret, field and path chec
   await verify(JSON.stringify({ actions: [{ action: 'c2pa.created', source: 'https://example.org/creator',
     url: 'self#jumbf=/c2pa/assertions/c2pa.actions' }] }))
 })
+
+for (const [label, xml] of [
+  ['plain element', '<access_token>tok123</access_token>'],
+  ['qualified element', '<ns:prompt>秘密需求</ns:prompt>'],
+  ['qualified attribute', '<item ns:api_key="hidden"/>'],
+]) {
+  test('XML | nested C2PA ' + label + ' cannot verify the writer or create a candidate', async t => {
+    const f = await fixture(t)
+    f.persist = true
+    f.output = decoratedPng('caBX', Buffer.from('<root xmlns:ns="urn:example"><entry>' + xml + '</entry></root>'), 'xml ', true)
+    const offer = await f.command('preview', await directPlan(f))
+    assert.equal(offer.firstVerification, true)
+    assert.equal((await f.confirm(offer)).status, 'pending_verification')
+    assert.notEqual(f.raster(), 'verified')
+    const status = await f.command('status')
+    assert.deepEqual(status.candidates, [])
+    assert.deepEqual(status.adoptable, [])
+    assert.deepEqual(await f.command('results'), [])
+    assert.deepEqual(f.calls, ['verify'])
+  })
+}
+
+test('XML | DTD, entities, decoded private text, attributes and CDATA are refused', async () => {
+  for (const xml of [
+    '<!DOCTYPE root><root/>', '<!ENTITY test "hidden"><root/>',
+    '<!DOCTYPE root [<!ENTITY ref SYSTEM "https://example.org/ext">]><root>&ref;</root>',
+    '<root><item>&#x2f;home&#47;alice/draft.png</item></root>',
+    '<root><item name="Be&#97;rer abcdefgh"/></root>',
+    '<root><![CDATA[/private/secret]]></root>',
+    '<root>Bear<![CDATA[er abcdefgh]]></root>',
+    '<root><item ns:session_id="abc" xmlns:ns="urn:test"/></root>',
+  ]) {
+    await assert.rejects(verifyCandidatePng(decoratedPng('caBX', Buffer.from(xml), 'xml ', true)), { code: 'private_data' })
+  }
+})
+
+test('XML | public HTTP paths survive unchanged through verification, gallery and adoption', async t => {
+  const f = await fixture(t)
+  f.persist = true
+  const source = 'https://example.org/home/creator'
+  const xml = '<x:meta xmlns:x="http://ns.adobe.com/xap/1.0/" x:source="' + source + '"><x:url>https://example.org/Users/creator</x:url></x:meta>'
+  f.output = decoratedPng('caBX', Buffer.from(xml), 'xml ', true)
+  const offer = await f.command('preview', await directPlan(f))
+  assert.equal((await f.confirm(offer)).status, 'unreviewed')
+  assert.equal(f.raster(), 'verified')
+  const { adoptable: [id] } = await f.command('status')
+  assert.deepEqual(await gallery(f.workspace, await openProject(f.workspace)).image(id), f.output)
+  const adopted = await f.command('adopt', { id, version: await f.version() })
+  assert.deepEqual(await (await openProject(f.workspace)).readAsset(adopted.blocks.at(-1).data.assetId, false), f.output)
+  assert.deepEqual(f.calls, ['verify'])
+  await verifyCandidatePng(decoratedPng('caBX', Buffer.from(JSON.stringify({ source })), 'json', true))
+})
+
+test('XML | public URL paths do not exempt credentials, secrets, query fields or adjacent local paths', async () => {
+  for (const source of [
+    'file:///home/example', 'https://user:pass@example.org/creator', 'http://alice@example.org/path',
+    'https://example.org/home/creator?access_token=abc', 'https://example.org/creator?%61pi_key=hidden',
+    'https://example.org/creator?source=%2Fhome%2Falice', 'https://example.org/creator?label=Bearer%20abcdef',
+    'https://example.org/home/creator /home/alice', 'https://example.org/home/creator /Users/secret',
+    '/home/creator', '/Users/alice/draft', 'C:\\Users\\alice\\draft', '/workspace/private.png',
+  ]) {
+    for (const [type, data] of [['json', JSON.stringify({ source })], ['xml ', '<root>' + source + '</root>']]) {
+      await assert.rejects(verifyCandidatePng(decoratedPng('caBX', Buffer.from(data), type, true)), { code: 'private_data' })
+    }
+  }
+})

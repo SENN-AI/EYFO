@@ -205,6 +205,7 @@
     "@retake-tools/package-sdk": "file:vendor/package-toolchain/0.1.7/retake-tools-package-sdk-0.1.7.tgz",
     "@retake-tools/plugin-runtime": "file:vendor/package-toolchain/0.1.7/retake-tools-plugin-runtime-0.1.7.tgz",
     "@retake/plugin-api": "file:vendor/package-toolchain/0.1.7/retake-plugin-api-0.1.7.tgz",
+    "@xmldom/xmldom": "0.9.12",
     "@xyflow/react": "12.11.1",
     "ai": "^7.0.32",
     "lucide-react": "1.22.0",
