@@ -1,0 +1,103 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { basename, join, relative, resolve } from 'node:path'
+import test from 'node:test'
+import { statFile } from '@electron/asar'
+import { assertPackageBoundary, launch, manifest } from './t25-package-helpers.mjs'
+
+function isolated(cwd) {
+  const { SystemRoot, WINDIR } = process.env
+  return {
+    SystemRoot, WINDIR, PATH: join(SystemRoot, 'System32'), TEMP: cwd, TMP: cwd,
+    USERPROFILE: cwd, APPDATA: cwd, LOCALAPPDATA: cwd, NODE_ENV: 'production',
+  }
+}
+
+async function checkX64(file) {
+  const bytes = await readFile(file)
+  assert.equal(bytes.toString('ascii', 0, 2), 'MZ')
+  const pe = bytes.readUInt32LE(60)
+  assert.equal(bytes.readUInt32LE(pe), 0x4550)
+  assert.equal(bytes.readUInt16LE(pe + 4), 0x8664)
+}
+
+// Run the unchanged T02 negative/rotation fixture in a separate runtime copy.
+// Its utility entry is the original installed ASAR. Neither the fixture nor
+// any test-only HTTP client is added to the production application.
+async function exerciseAuthority(bundle, root, asar) {
+  const host = join(root, 'fixture')
+  const cwd = join(root, 'matrix')
+  await mkdir(cwd)
+  await cp(bundle, host, { recursive: true, filter: path => !basename(path).startsWith('app.asar') })
+  const app = join(host, 'resources', 'app')
+  await mkdir(app)
+  await cp(new URL('./authority-host.cjs', import.meta.url), join(app, 'authority-host.cjs'))
+  await writeFile(join(app, 'package.json'), JSON.stringify({ name: 'eyes-fixture', main: 'index.cjs' }))
+  // GUI executables do not reliably have a console on Windows.
+  await writeFile(join(app, 'index.cjs'), `
+    process.argv[2] = process.env.FIXTURE_ASAR
+    console.log = json => require('node:fs').writeFileSync('matrix.json', json, { flag: 'wx' })
+    require('./authority-host.cjs')
+  `)
+  const result = spawnSync(join(host, 'EYES.exe'), ['--user-data-dir=' + cwd], {
+    cwd, timeout: 30000, env: { ...isolated(cwd), FIXTURE_ASAR: asar },
+  })
+  if (result.error) throw result.error
+  assert.ok(!/[a-f0-9]{64}/.test(String(result.stdout) + result.stderr), 'possible credential in fixture output')
+  assert.equal(result.status, 0, 'authority fixture ' + (result.stderr.toString().match(/cjs:\d+/g) ?? []))
+  const matrix = JSON.parse(await readFile(join(cwd, 'matrix.json'), 'utf8'))
+  assert.equal(matrix.allowed, 7)
+  assert.equal(matrix.rejected, 80)
+  assert.equal(matrix.oldStatus, 401)
+  assert.equal(matrix.newStatus, 200)
+  assert.equal(matrix.unattendedStatus, 401)
+  assert.equal(matrix.sharp, '0.34.5')
+  assert.deepEqual([matrix.width, matrix.height], [16, 16])
+  assert.deepEqual(matrix.pixel, [25, 80, 210, 255])
+  assert.match(matrix.sha256, /^[0-9a-f]{64}$/)
+  console.log(matrix)
+  return matrix
+}
+
+test('A36/A03 win32-x64 packaged image, service matrix and teardown', { timeout: 150000 }, async () => {
+  assert.equal(process.platform, 'win32')
+  assert.equal(process.arch, 'x64')
+  const root = await mkdtemp(join(tmpdir(), 'EYES 中文 自检 '))
+  try {
+    assert.ok(!resolve(root).toLowerCase().startsWith(resolve('.').toLowerCase() + '\\'))
+    const bundle = join(root, 'EYES-win32-x64')
+    await cp(resolve('out/EYES-win32-x64'), bundle, { recursive: true })
+    const asar = join(bundle, 'resources', 'app.asar')
+    assertPackageBoundary(asar)
+    await checkX64(join(bundle, 'EYES.exe'))
+    const sharp = join('node_modules', '@img', 'sharp-win32-x64')
+    const native = join(sharp, 'lib', 'sharp-win32-x64.node')
+    for (const name of [join('node_modules', 'sharp', 'lib', 'index.js'), native]) {
+      assert.equal(statFile(asar, name).unpacked, true)
+    }
+    const unpacked = asar + '.unpacked'
+    await checkX64(join(unpacked, native))
+    const pkg = JSON.parse(await readFile(join(unpacked, sharp, 'package.json'), 'utf8'))
+    assert.equal(pkg.name, '@img/sharp-win32-x64')
+    assert.equal(pkg.version, '0.34.5')
+    const before = manifest(bundle, true)
+    const entry = path => before.find(item => item[0] === relative(bundle, path))[3]
+    console.log({ entries: before.length, files: before.filter(item => item[3]).length,
+      bytes: before.reduce((sum, item) => sum + (item[3] ? item[2] : 0), 0),
+      asarSha256: entry(asar), exeSha256: entry(join(bundle, 'EYES.exe')),
+      treeSha256: createHash('sha256').update(JSON.stringify(before.map(([path, , size, hash]) =>
+        [path, size, hash]))).digest('hex') })
+    const matrix = await exerciseAuthority(bundle, root, asar)
+    assert.deepEqual(manifest(bundle, true), before)
+    for (const mode of ['quit', 'SIGKILL']) {
+      await launch(bundle, root, mode, matrix, false, isolated)
+      assert.deepEqual(manifest(bundle, true), before)
+    }
+    console.log('Installation manifest unchanged after all three checks')
+  } finally {
+    await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 })
+  }
+})

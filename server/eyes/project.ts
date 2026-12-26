@@ -9,7 +9,22 @@ import { publishExecutionEvent } from '../execution-events';
 import { assetPath, boardId, executionId, projectId } from './routes';
 import type { BoardSnapshot } from '../../src/core/types';
 import { basename, dirname, join } from 'node:path';
-import type { Edit } from '../../src/eyes/commands';
+import { z } from 'zod';
+import { edit } from '../../src/eyes/commands';
+
+const textChange = z.strictObject({
+  kind: z.literal('update-text'), id: z.string().min(1).max(80), text: z.string().trim().min(1).max(500),
+});
+export const canvasEdit = z.union([edit, textChange]);
+
+const candidateRecord = z.strictObject({
+  id: z.uuid(), projectId: z.literal(projectId), boardId: z.literal(boardId),
+  targetId: z.string().min(1).max(80), sourceSha256: z.hash('sha256'),
+  sha256: z.hash('sha256'), review: z.enum(['reviewed', 'unreviewed']),
+});
+type Candidate = z.infer<typeof candidateRecord>;
+type ResultCallback = (image: Buffer) => Promise<Candidate>;
+
 
 const assetIdPattern = /^img_[0-9a-f]{32}$/;
 const previewPath = (id: string) => '/api/local/assets/' + projectId + '/' + id + '/thumb.webp';
@@ -46,11 +61,25 @@ export async function openProject(workspace: string) {
     || snapshot.project.defaultBoardId !== boardId || snapshot.project.codexProjectPath
     || snapshot.project.localRoot !== '.' || snapshot.layers.length !== 1
     || snapshot.layers[0].boardId !== boardId || snapshot.blocks.some(block =>
-      block.boardId !== boardId || block.layerId !== snapshot.layers[0].id || block.parentGroupId
-      || !['image', 'text'].includes(block.type))
+      block.boardId !== boardId || block.layerId !== snapshot.layers[0].id
+      || !['image', 'text', 'group'].includes(block.type))
     || snapshot.assets.some(asset => asset.projectId !== projectId || !assetIdPattern.test(asset.assetId)
       || asset.storageKey !== 'assets/' + asset.assetId + '.bin'
       || asset.previewUrl !== previewPath(asset.assetId))) throw new Error('unsupported board');
+
+  // Reject ambiguous, dangling or cyclic group ancestry before accepting edits.
+  const blocks = new Map(snapshot.blocks.map(block => [block.blockId, block]));
+  if (blocks.size !== snapshot.blocks.length) throw new Error('duplicate block');
+  for (const block of snapshot.blocks) {
+    const seen = new Set([block.blockId]);
+    let parent = block.parentGroupId;
+    while (parent !== undefined) {
+      const group = blocks.get(parent);
+      if (group?.type !== 'group' || seen.has(parent)) throw new Error('invalid group');
+      seen.add(parent);
+      parent = group.parentGroupId;
+    }
+  }
 
   const assetFile = (id: string, thumbnail: boolean) =>
     join(dirname(files.preview), id + (thumbnail ? '.webp' : '.bin'));
@@ -63,10 +92,24 @@ export async function openProject(workspace: string) {
   const past: BoardSnapshot[] = [];
   const future: BoardSnapshot[] = [];
   let writing = false;
-  async function apply(expected: string, action: Edit, active: () => boolean) {
-    if (writing || expected !== snapshot.board.updatedAt || snapshot.layers[0].locked !== false
-      || snapshot.blocks.some(b => b.data.locked || b.data.groupPositionLocked || b.data.groupContentLocked
-        || b.data.groupContentsLocked)) throw new Error('conflict or lock');
+  async function apply(expected: string, action: z.infer<typeof canvasEdit>, active: () => boolean) {
+    if (writing || expected !== snapshot.board.updatedAt || snapshot.layers[0].locked !== false) {
+      throw new Error('conflict or lock');
+    }
+    // Text changes affect just one node and its enclosing groups. Keep the
+    // existing board-wide guard for operations that can restore whole snapshots.
+    if (action.kind === 'update-text') {
+      const byId = new Map(snapshot.blocks.map(block => [block.blockId, block]));
+      let block = byId.get(action.id);
+      if (block?.type !== 'text') throw new Error('invalid text target');
+      while (block) {
+        if (block.data.locked || block.data.groupContentLocked || block.data.groupContentsLocked) {
+          throw new Error('content locked');
+        }
+        block = block.parentGroupId === undefined ? undefined : byId.get(block.parentGroupId);
+      }
+    } else if (snapshot.blocks.some(b => b.data.locked || b.data.groupPositionLocked || b.data.groupContentLocked
+      || b.data.groupContentsLocked)) throw new Error('conflict or lock');
     writing = true;
     try {
       await projectPaths(workspace);
@@ -119,6 +162,10 @@ export async function openProject(workspace: string) {
           size: { width: 224, height: 126 }, zIndex: next.blocks.length,
           data: { title: '创意笔记', body: action.text }, createdAt: timestamp, updatedAt: timestamp,
         });
+      } else if (action.kind === 'update-text') {
+        const index = lookup(action.id);
+        const block = next.blocks[index];
+        next.blocks[index] = { ...block, data: { ...block.data, body: action.text }, updatedAt: timestamp };
       } else if (action.kind === 'move') {
         for (const { id, position } of action.positions) {
           const index = lookup(id);
@@ -153,6 +200,71 @@ export async function openProject(workspace: string) {
     }
   }
 
+  const recordPath = (id: string) => join(root, 'candidate-' + z.uuid().parse(id) + '.json');
+  const imagePath = (hash: string) => join(dirname(files.preview), 'candidate-' + hash + '.png');
+
+  async function candidate(id: string) {
+    const record = candidateRecord.parse(JSON.parse((await readSafe(recordPath(id))).toString()));
+    if (record.id !== id) throw new Error('candidate mismatch');
+    return record;
+  }
+
+  async function candidates() {
+    await projectPaths(workspace);
+    const names = (await readdir(root)).filter(name => /^candidate-.*\.json$/.test(name)).sort();
+    return Promise.all(names.map(name => candidate(name.slice(10, -5))));
+  }
+
+  async function candidateImage(id: string) {
+    await projectPaths(workspace);
+    const { sha256 } = await candidate(id);
+    const bytes = await readSafe(imagePath(sha256));
+    if (digest(bytes) !== sha256) throw new Error('candidate image changed');
+    return bytes;
+  }
+
+  // Internal one-slot execution seam. The adapter receives only a callback,
+  // never a project writer, a lock operation or a way to select a different slot.
+  async function submitCandidate(targetId: string, execute: (receive: ResultCallback) => Promise<void>,
+    review: (image: Buffer) => Promise<void>) {
+    if (!snapshot.blocks.some(block => block.blockId === targetId)) throw new Error('unknown target');
+    const sourceSha256 = digest(head);
+    const id = randomUUID();
+    let pending: Promise<Candidate> | undefined;
+    let acceptedHash: string | undefined;
+    async function store(bytes: Buffer, sha256: string) {
+      if (bytes.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') throw new Error('expected PNG');
+      await sharp(bytes, { limitInputPixels: 48_000_000, failOn: 'error' }).raw().toBuffer();
+      await projectPaths(workspace);
+      if (!(await publishOnce(imagePath(sha256), bytes)).equals(bytes)) throw new Error('image conflict');
+      let status: Candidate['review'] = 'unreviewed';
+      try {
+        await review(Buffer.from(bytes));
+        status = 'reviewed';
+      } catch {
+        // Review has no execution capability. Keep the original image on failure.
+      }
+      const record = candidateRecord.parse({ id, projectId, boardId, targetId, sourceSha256, sha256, review: status });
+      const data = Buffer.from(JSON.stringify(record));
+      await projectPaths(workspace);
+      if (!(await publishOnce(recordPath(id), data)).equals(data)) throw new Error('slot conflict');
+      return record;
+    }
+    await execute(async image => {
+      const bytes = Buffer.from(image);
+      const hash = digest(bytes);
+      if (pending && acceptedHash !== hash) throw new Error('slot conflict');
+      if (!pending) {
+        acceptedHash = hash;
+        pending = store(bytes, hash).catch(error => {
+          pending = undefined;
+          throw error;
+        });
+      }
+      return pending;
+    });
+  }
+
   let preview: Buffer | undefined;
   async function checkImage() {
     publishExecutionEvent(executionId, { type: 'execution.started' });
@@ -185,7 +297,7 @@ export async function openProject(workspace: string) {
   }
 
   return {
-    checkImage, image, apply, readAsset,
+    checkImage, image, apply, readAsset, submitCandidate, candidates, candidateImage,
     snapshot: async () => snapshot,
     workspace: async () => ({
       defaultProjectId: projectId,

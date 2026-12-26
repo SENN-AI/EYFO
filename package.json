@@ -167,6 +167,8 @@
     "predesktop:package:win": "npm run desktop:build",
     "eyes:t03:test": "node --import tsx --test tests/eyes/t03-canvas-interaction.test.mjs",
     "eyes:t03:benchmark": "node --import tsx scripts/benchmark-a22-mac.mjs",
+    "eyes:a08:test": "node --import tsx --test tests/eyes/t25-a08-fault-guard.test.mjs tests/eyes/t25-atomic.test.mjs",
+    "eyes:t25:test": "npm run eyes:a08:test && node --test tests/eyes/t25-win-packaged.test.mjs",
     "eyes:t02:test": "node --test tests/eyes/t02-service-boundary.test.mjs",
     "desktop:package:mac": "electron-forge package --platform=darwin --arch=arm64",
     "desktop:package:win": "electron-forge package --platform=win32 --arch=x64"

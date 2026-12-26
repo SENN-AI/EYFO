@@ -1,7 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { publishExecutionEvent } from '../execution-events';
-import { edit } from '../../src/eyes/commands';
 import { createSession } from './session';
 import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -11,7 +10,7 @@ import sharp from 'sharp';
 import { withSnapshotDigest } from '../../src/core/installedRuntimeRegistry';
 import { rendererFile } from '../../desktop/platform';
 import { handleLocalRead, sendJson, writeNdjson } from './local-api';
-import { openProject } from './project';
+import { canvasEdit, openProject } from './project';
 import { allowedRoute, boardId, executionId, projectId, sessionHeader, staticType } from './routes';
 
 function validSource(req: IncomingMessage, origin: string, document: boolean) {
@@ -75,7 +74,7 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
       if (!credential.active()) return sendJson(res, { error: 'Unauthorized' }, 401);
       if (canvas) {
         if (Object.keys(command).length !== 4 || typeof command.version !== 'string') throw new Error('invalid edit');
-        const action = edit.parse(command.action);
+        const action = canvasEdit.parse(command.action);
         const result = await project.apply(command.version, action, credential.active);
         return sendJson(res, action.kind === 'move' ? { version: result.board.updatedAt } : result);
       }
@@ -115,6 +114,12 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
       const { width, height, format } = await sharp(image).metadata();
       writeNdjson(res, { type: 'result', result: { text: `${format} ${width}×${height}` } });
       return res.end();
+    }
+    if (url.pathname === '/api/eyes/candidates') return sendJson(res, await project.candidates());
+    if (url.pathname.startsWith('/api/eyes/candidates/')) {
+      const bytes = await project.candidateImage(url.pathname.slice('/api/eyes/candidates/'.length, -4));
+      res.setHeader('Content-Type', 'image/png');
+      return res.end(bytes);
     }
     const type = staticType(url.pathname);
     if (type) {
@@ -169,6 +174,7 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
   if (!address || typeof address === 'string') throw new Error('No listener');
   origin = `http://127.0.0.1:${address.port}`;
   return {
+    submitCandidate: project.submitCandidate,
     port: address.port, expiresAt: session.expiresAt, rotate: session.rotate,
     close(done: () => void) {
       server.close(done);
