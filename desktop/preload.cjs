@@ -3,6 +3,15 @@ const { contextBridge, ipcRenderer } = require('electron')
 const version = () => ipcRenderer.invoke('eyes:version')
 contextBridge.exposeInMainWorld('eyes', Object.freeze({ version }))
 
+ipcRenderer.on('eyes:edit', (_event, command) => {
+  if (!['undo', 'redo', 'selectAll'].includes(command)) return
+  if (document.activeElement?.matches('input,textarea,[contenteditable=true]')) {
+    document.execCommand(command)
+  } else {
+    window.dispatchEvent(new CustomEvent('eyes-edit', { detail: command }))
+  }
+})
+
 // Opt-in offline check uses the same isolated window and network policy as
 // the workbench. Only a sequence number is returned to the main process.
 if (process.argv.includes('--eyes-check-channels')) {
@@ -75,4 +84,13 @@ async function checkChannels() {
   if (next.stream.readyState !== EventSource.OPEN) throw new Error('stream')
   window.addEventListener('pagehide', () => next.stream.close(), { once: true })
   return latest
+}
+
+// Isolated-world instrumentation. No benchmark or IPC API is exposed to the page.
+const probe = process.argv.find(arg => arg.startsWith('--eyes-internal-probe='))
+if (probe) {
+  window.addEventListener('DOMContentLoaded', () => {
+    require('../src/eyes/native-probe.cjs')(probe.split('=')[1], ipcRenderer)
+      .catch(error => ipcRenderer.invoke('eyes:probe-end', [Number(error.message) || -1]))
+  }, { once: true })
 }

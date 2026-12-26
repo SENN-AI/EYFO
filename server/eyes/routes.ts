@@ -28,9 +28,11 @@ export function allowedRoute(method: string, url: URL): boolean {
     return false;
   }
   if (method === 'POST') {
-    return pathname === '/api/eyes/image-check' || pathname === '/api/local/agent/runtime/turn';
+    return pathname === '/api/eyes/canvas' || pathname === '/api/eyes/inspect'
+      || pathname === '/api/eyes/image-check' || pathname === '/api/local/agent/runtime/turn';
   }
   if (method !== 'GET') return false;
+  if (/^\/api\/local\/assets\/proj_eyes\/img_[0-9a-f]{32}\/thumb\.webp$/.test(pathname)) return !url.search;
   if (reads.has(pathname)) return true;
   return !url.search && staticType(pathname) !== undefined;
 }

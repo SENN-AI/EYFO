@@ -1,3 +1,4 @@
+import { Desk } from './eyes/Desk';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 import { Loader2, RefreshCw, TriangleAlert } from 'lucide-react';
 import { BoardHistoryPanel } from './components/BoardHistoryPanel';
@@ -187,6 +188,10 @@ export function App({
         onRetry={boardSession.retryLoad}
       />
     );
+  }
+
+  if (typeof window !== 'undefined' && 'eyes' in window) {
+    return <Desk initial={boardSession.snapshot} />;
   }
 
   return (

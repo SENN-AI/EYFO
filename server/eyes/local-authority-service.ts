@@ -1,3 +1,7 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { createHash } from 'node:crypto';
+import { publishExecutionEvent } from '../execution-events';
+import { edit } from '../../src/eyes/commands';
 import { createSession } from './session';
 import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -20,18 +24,17 @@ function validSource(req: IncomingMessage, origin: string, document: boolean) {
     (req.headersDistinct[key]?.length ?? 0) <= 1);
 }
 
-async function scopedCommand(req: IncomingMessage) {
+async function scopedCommand(req: IncomingMessage, limit: number) {
   if (req.headers['content-type']?.split(';')[0] !== 'application/json') return false;
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 1024) return false;
+    if (size > limit) return false;
     chunks.push(chunk);
   }
   const input = JSON.parse(Buffer.concat(chunks).toString());
-  return input?.projectId === projectId && input.boardId === boardId
-    && input.operation === 'image-check' && Object.keys(input).length === 3;
+  return input?.projectId === projectId && input.boardId === boardId ? input : undefined;
 }
 
 export async function startAuthority(workspace: string, token: string, ttlMs?: number) {
@@ -47,6 +50,7 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
     }),
     pluginRuntime: new PluginRuntimeHost({ installedModules: [], safeMode: true }).snapshot(),
   };
+  let inspecting = false;
   let origin = '';
   const session = createSession(token, ttlMs);
   async function handle(req: IncomingMessage, res: ServerResponse) {
@@ -65,8 +69,45 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
       return sendJson(res, { error: 'Forbidden' }, 403);
     }
     if (req.method === 'POST') {
-      if (!await scopedCommand(req)) return sendJson(res, { error: 'Forbidden' }, 403);
+      const canvas = url.pathname === '/api/eyes/canvas';
+      const command = await scopedCommand(req, canvas ? 25 * 1024 * 1024 : 1024);
+      if (!command) return sendJson(res, { error: 'Forbidden' }, 403);
       if (!credential.active()) return sendJson(res, { error: 'Unauthorized' }, 401);
+      if (canvas) {
+        if (Object.keys(command).length !== 4 || typeof command.version !== 'string') throw new Error('invalid edit');
+        const action = edit.parse(command.action);
+        const result = await project.apply(command.version, action, credential.active);
+        return sendJson(res, action.kind === 'move' ? { version: result.board.updatedAt } : result);
+      }
+      if (url.pathname === '/api/eyes/inspect') {
+        if (inspecting || Object.keys(command).length !== 3 || command.operation !== 'inspect') throw new Error('busy');
+        inspecting = true;
+        try {
+          const { assets } = await project.snapshot();
+          res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+          publishExecutionEvent(executionId, { type: 'execution.started' });
+          writeNdjson(res, { text: '正在检查本地素材' });
+          for (const [index, asset] of assets.entries()) {
+            if (res.destroyed || !credential.active()) return res.end();
+            const bytes = await project.readAsset(asset.assetId, false);
+            if (createHash('sha256').update(bytes).digest('hex') !== (asset as { sha256?: string }).sha256) {
+              throw new Error('content changed');
+            }
+            const { width, height } = await sharp(bytes).metadata();
+            writeNdjson(res, { text: '原图 ' + (index + 1) + ' · ' + width + ' × ' + height });
+            publishExecutionEvent(executionId, {
+              type: 'execution.progress', current: index + 1, total: assets.length, phase: 'result_importing',
+            });
+            // Pace the offline rehearsal so both streams remain visible during editing.
+            await delay(150);
+          }
+          writeNdjson(res, { text: '本地检查完成 · ' + assets.length + ' 张', done: true });
+          return res.end();
+        } finally {
+          inspecting = false;
+        }
+      }
+      if (command.operation !== 'image-check' || Object.keys(command).length !== 3) throw new Error('invalid operation');
       if (url.pathname === '/api/eyes/image-check') return sendJson(res, await project.checkImage());
       const image = project.image();
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');

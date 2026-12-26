@@ -1,8 +1,9 @@
+import { installEditMenu } from './menu';
 import { setTimeout as delay } from 'node:timers/promises';
 import { connectAuthority } from './session';
 import { mkdir } from 'node:fs/promises';
 import { publishOnce } from '../server/eyes/atomic-file';
-import { app, BrowserWindow, ipcMain, session, utilityProcess, type UtilityProcess } from 'electron';
+import { app, BrowserWindow, ipcMain, screen, session, utilityProcess, type UtilityProcess } from 'electron';
 import { desktopPaths, hasIsolatedPath, serviceEnvironment, stopService } from './platform';
 import { allowedRoute, projectId, sessionHeader } from '../server/eyes/routes';
 
@@ -31,6 +32,10 @@ app.on('before-quit', event => {
 process.on('SIGTERM', () => app.quit());
 
 async function start() {
+  const mode = app.commandLine.getSwitchValue('eyes-a22');
+  const probe = !selfCheck && app.commandLine.hasSwitch('user-data-dir')
+    && /[/\\]eyes-a22-[a-zA-Z0-9]{6}[/\\]run-\d$/.test(app.getPath('userData'))
+    && ['cold', 'measure', 'interaction'].includes(mode) ? mode : undefined;
   const paths = desktopPaths(app.getAppPath(), app.getPath('userData'));
   await mkdir(paths.workspace, { recursive: true, mode: 0o700 });
   const worker = utilityProcess.fork(paths.service, [], {
@@ -56,14 +61,16 @@ async function start() {
   isolated.setPermissionCheckHandler(() => false);
   isolated.on('will-download', event => event.preventDefault());
   window = new BrowserWindow({
-    width: 1280, height: 800, title: 'EYES',
+    width: 1280, height: 800, minWidth: 640, minHeight: 420, backgroundColor: '#0D0D0F', title: 'EYES',
     webPreferences: {
       session: isolated, preload: paths.preload, nodeIntegration: false, sandbox: true,
       contextIsolation: true, webSecurity: true, devTools: false, webviewTag: false,
-      additionalArguments: selfCheck ? ['--eyes-check-channels'] : [],
+      additionalArguments: selfCheck ? ['--eyes-check-channels']
+        : probe ? ['--eyes-internal-probe=' + probe] : [],
     },
   });
   const contents = window.webContents;
+  installEditMenu(contents);
   contents.setWindowOpenHandler(() => ({ action: 'deny' }));
   contents.on('will-navigate', event => event.preventDefault());
   contents.on('will-frame-navigate', event => event.preventDefault());
@@ -139,6 +146,52 @@ async function start() {
         electron: process.versions.electron, isolatedPath: hasIsolatedPath(),
       }));
       if (!(await publishOnce(paths.report, report)).equals(report)) quitWithError();
+    });
+  }
+  if (probe) {
+    // Only numeric samples leave the isolated world. No arbitrary input,
+    // scripts, file names or browser debugging interfaces are accepted.
+    let peakKiB = 0;
+    const sample = () => {
+      const total = app.getAppMetrics().reduce((sum, item) => sum + item.memory.workingSetSize, 0);
+      peakKiB = Math.max(peakKiB, total);
+    };
+    const timer = setInterval(sample, 25);
+    ipcMain.handleOnce('eyes:probe-ready', event => {
+      if (!trusted(event)) throw new Error('Forbidden');
+      sample();
+      process.stdout.write('EYES_READY\n');
+    });
+    if (probe === 'interaction') {
+      ipcMain.handleOnce('eyes:probe-focus', async event => {
+        if (!trusted(event) || !window) throw new Error('Forbidden');
+        window.hide();
+        await delay(180);
+        window.show();
+        window.focus();
+      });
+      for (const chord of ['V', 'Z', 'Shift+Z', 'A', 'C']) {
+        ipcMain.handleOnce('eyes:probe-' + chord, event => {
+          if (!trusted(event) || !contents.isFocused()) throw new Error('Forbidden');
+          const modifiers: Electron.KeyboardInputEvent['modifiers'] = ['meta'];
+          if (chord.includes('+')) modifiers.push('shift');
+          for (const type of ['keyDown', 'keyUp'] as const) {
+            contents.sendInputEvent({ type, keyCode: chord.slice(-1), modifiers });
+          }
+        });
+      }
+    }
+    ipcMain.handleOnce('eyes:probe-end', (event, samples) => {
+      clearInterval(timer);
+      if (!trusted(event) || !Array.isArray(samples) || samples.length > 500 || !samples.every(Number.isFinite)) {
+        return quitWithError();
+      }
+      sample();
+      const { size, scaleFactor } = screen.getDisplayMatching(window!.getBounds());
+      process.stdout.write('EYES_RESULT ' + JSON.stringify({
+        samples, peakKiB, size, scaleFactor, port, servicePid: worker.pid,
+      }) + '\n');
+      app.quit();
     });
   }
   await window.loadURL(home);
