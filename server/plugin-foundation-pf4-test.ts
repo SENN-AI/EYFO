@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import {
   mkdtemp,
   readFile,
-  stat,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { assertPrivateFile } from './assert-private-file-test-helper';
 import {
   PluginFoundationConfigStore,
   pluginExperienceStateFile,
@@ -122,10 +122,7 @@ assert.equal(
   )).schemaVersion,
   1,
 );
-assert.equal(
-  (await stat(path.join(packagesRoot, pluginSettingsStateFile))).mode & 0o777,
-  0o600,
-);
+await assertPrivateFile(path.join(packagesRoot, pluginSettingsStateFile));
 
 process.stdout.write(`${JSON.stringify({
   experienceProfilePersistedSeparately: true,
