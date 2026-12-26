@@ -10,9 +10,9 @@
 | --- | --- | --- | --- | --- |
 | 01 | [#2](https://github.com/SENN-AI/EYFO/issues/2) | [M0][T01] 冻结上游基线与 Mac 可复现冷构建 | None | done (`216f0d5`) |
 | 02 | [#3](https://github.com/SENN-AI/EYFO/issues/3) | [M0][T24] 建立双平台 GitHub Actions 必检与跨平台测试入口 | #2 | in-progress |
-| 03 | [#4](https://github.com/SENN-AI/EYFO/issues/4) | [M0][T02] 构建 Electron 桌面核心、本地权威服务与 Mac 独立 .app | #2 | in-progress |
-| 04 | [#5](https://github.com/SENN-AI/EYFO/issues/5) | [M0][T03] 联调 Mac 原生画布交互与 100 节点性能预验 | #4 | ready-for-agent |
-| 05 | [#6](https://github.com/SENN-AI/EYFO/issues/6) | [M0][T04] 拆分双层 Agent 能力发现、本机真生图后端绑定与进程回收 | #4 | ready-for-agent |
+| 03 | [#4](https://github.com/SENN-AI/EYFO/issues/4) | [M0][T02] 构建 Electron 桌面核心、本地权威服务与 Mac 独立 .app | #2 | done (`bc7774e`) |
+| 04 | [#5](https://github.com/SENN-AI/EYFO/issues/5) | [M0][T03] 联调 Mac 原生画布交互与 100 节点性能预验 | #4 | in-progress |
+| 05 | [#6](https://github.com/SENN-AI/EYFO/issues/6) | [M0][T04] 拆分双层 Agent 能力发现、本机真生图后端绑定与进程回收 | #4 | in-progress |
 | 06 | [#7](https://github.com/SENN-AI/EYFO/issues/7) | [M0][T05] 打通 Mac 独立应用首次跨层真实出图、回看、采纳与基础故障防护 | #5, #6 | ready-for-agent |
 | 07 | [#8](https://github.com/SENN-AI/EYFO/issues/8) | [M0][T25] 构建 Windows x64 生产应用目录与离线打包自检 | #4, #3 | ready-for-agent |
 | 08 | [#9](https://github.com/SENN-AI/EYFO/issues/9) | [M0][T26] 适配 Windows 本机可信 CLI 入口、安全传参与进程树回收 | #6, #8 | ready-for-agent |
