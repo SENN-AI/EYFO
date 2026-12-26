@@ -3,7 +3,7 @@ import { realpathSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
 import type { CliName, CliResolver } from './cli';
 import type { Launch, ProcessOwner } from './process';
-import { frame, supervisor } from './win32-host';
+import { supervisor } from './win32-host';
 
 export interface WindowsTarget {
   readonly name: CliName;
@@ -34,13 +34,14 @@ function inspect(name: CliName, roots: readonly string[], entry?: string): Windo
     throw new Error('unsafe_path');
   }
   const projects = [...new Set([...roots, ...roots.map(root => realpathSync.native(root))])];
-  const host = supervisor();
+  const host = supervisor({ target: { name, projects, entry } });
   const result = spawnSync(host.file, host.args, {
-    ...host.options, input: frame({ target: { name, projects, entry } }), timeout: 15000, encoding: 'utf8',
+    ...host.options, stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000, encoding: 'utf8',
   });
   if (result.status !== 0) {
-    const error = result.stderr?.trim();
-    const code = Object.hasOwn(reasons, error) ? error : 'verification_failed';
+    const error = result.stderr?.trim().replace(/^load;ready;/, '') ?? '';
+    const stage = result.stderr?.match(/^(?:load;)?(?:ready;)?(?:[a-zA-Z]+Exception)?(?:CS[0-9]{4})?/)?.[0] ?? '';
+    const code = Object.hasOwn(reasons, error) ? error : 'verification_failed ' + stage + ((result.error as NodeJS.ErrnoException)?.code ?? result.status);
     throw new Error(code + ' ' + (reasons[code] ?? '无法完成 Windows 安全检查') + '，请手选可信的同名 .exe 或停用');
   }
   return JSON.parse(result.stdout);

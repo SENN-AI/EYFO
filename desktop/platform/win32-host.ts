@@ -3,10 +3,22 @@ import { join } from 'node:path';
 import { trustSource } from './win32-trust';
 
 // PowerShell is only a loader for this fixed .NET Framework program. Requests
-// are length-prefixed UTF-8 JSON on stdin, followed by the raw CLI input stream.
-const program = String.raw`
+// are JSON data, never interpreted. Stdin belongs entirely to the CLI.
+const bootstrap = `
 $ErrorActionPreference = 'Stop'
-Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.Web.Extensions.dll -TypeDefinition @'
+try {
+  [Console]::Error.Write('load;')
+  Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.Web.Extensions.dll -TypeDefinition $env:EYES_HOST
+  [Console]::Error.Write('ready;')
+  [EyesHost]::Main()
+  exit 0
+} catch {
+  [Console]::Error.Write($_.Exception.GetBaseException().GetType().Name)
+  if ($_.Exception.Message -match 'CS[0-9]{4}') { [Console]::Error.Write($Matches[0]) }
+  exit 1
+}
+`;
+const program = String.raw`
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -109,10 +121,8 @@ ${trustSource}
         var host = new EyesHost();
         var json = new JavaScriptSerializer();
         var input = Console.OpenStandardInput();
-        var reader = new BinaryReader(input);
-        int size = reader.ReadInt32();
-        if (size < 1 || size > 1048576) throw new InvalidDataException();
-        var r = json.Deserialize<Request>(Encoding.UTF8.GetString(reader.ReadBytes(size)));
+        var r = json.Deserialize<Request>(Environment.GetEnvironmentVariable("EYES_META"));
+        Environment.SetEnvironmentVariable("EYES_META", null);
         if (r.parent != 0) Guard(r.parent);
         try {
             var target = host.Inspect(r.target);
@@ -130,11 +140,9 @@ ${trustSource}
         } finally { GC.KeepAlive(host); }
     }
 }
-'@
-[EyesHost]::Main()
 `;
 
-export function supervisor() {
+export function supervisor(request: object) {
   const root = process.env.SystemRoot;
   if (process.platform !== 'win32' || process.arch !== 'x64' || !root || !/^[A-Za-z]:\\Windows$/i.test(root)) {
     throw new Error('Windows x64 supervisor unavailable');
@@ -144,18 +152,10 @@ export function supervisor() {
   const temp = join(profile, 'AppData', 'Local', 'Temp');
   return {
     file: join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-    args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', program],
+    args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', bootstrap],
     options: {
       shell: false, windowsHide: true, cwd: system,
-      env: { SystemRoot: root, WINDIR: root, PATH: system, TEMP: temp, TMP: temp, USERPROFILE: profile },
+      env: { EYES_HOST: program, EYES_META: JSON.stringify(request), SystemRoot: root, WINDIR: root, PATH: system, TEMP: temp, TMP: temp, USERPROFILE: profile },
     },
   };
-}
-
-export function frame(request: object) {
-  const body = Buffer.from(JSON.stringify(request));
-  if (body.length > 1048576) throw new Error('Launch metadata too large');
-  const size = Buffer.alloc(4);
-  size.writeUInt32LE(body.length);
-  return Buffer.concat([size, body]);
 }

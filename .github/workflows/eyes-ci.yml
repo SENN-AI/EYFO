@@ -69,9 +69,14 @@ jobs:
           assert.ok(require.cache[require.resolve(names[0] + '/sharp.node')])
           console.log('sharp', sharp.versions.sharp, 'libvips', sharp.versions.vips)
           NODE
-      - name: T26 Windows trusted CLI and Job Object isolation
-        if: matrix.platform == 'win32'
-        run: npm run eyes:t26:test
+      - name: T26 Windows trusted CLI and Job Objects or Mac T04 process isolation
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            npm run eyes:t26:test
+          else
+            node --import tsx --test tests/eyes/t04-process-reclamation.test.mjs
+          fi
       - run: npm run typecheck
       - run: npm run build
       - run: npm run host-kit:test

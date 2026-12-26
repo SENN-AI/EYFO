@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import type { Launch, ManagedTask, ProcessOwner } from './process';
 import { verifiedTarget } from './win32-cli';
-import { frame, supervisor } from './win32-host';
+import { supervisor } from './win32-host';
 
 type StopReason = 'timeout' | 'canceled';
 
@@ -19,8 +19,7 @@ export class WindowsProcessOwner implements ProcessOwner {
       || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) {
       throw new Error('Invalid managed launch');
     }
-    const host = supervisor();
-    const header = frame({ target, parent: process.pid, argv, cwd, home, codexHome });
+    const host = supervisor({ target, parent: process.pid, argv, cwd, home, codexHome });
     const child = spawn(host.file, host.args, { ...host.options, stdio: ['pipe', 'pipe', 'ignore'] });
     let reason: StopReason | undefined;
     const stop = (why?: StopReason) => {
@@ -41,7 +40,6 @@ export class WindowsProcessOwner implements ProcessOwner {
     });
     const task = { pgid: child.pid, stdin: child.stdin, stdout: child.stdout, done };
     this.jobs.set(id, { task, stop });
-    child.stdin.write(header);
     return task;
   }
 
