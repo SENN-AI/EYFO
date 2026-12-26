@@ -1,3 +1,5 @@
+import { macCliResolver, windowsCliResolver } from './cli';
+import { MacProcessOwner, WindowsProcessOwner } from './process';
 import { mkdir, lstat } from 'node:fs/promises';
 import path from 'node:path';
 import type { UtilityProcess } from 'electron';
@@ -84,3 +86,14 @@ export function hasIsolatedPath() {
 
 export * from './cli';
 export * from './process';
+
+/** Pass both fields to discovery so probing and invocation use the same platform. */
+export function createCliPlatform() {
+  if (process.platform === 'win32' && process.arch === 'x64') {
+    return { resolver: windowsCliResolver, owner: new WindowsProcessOwner() };
+  }
+  if (process.platform === 'darwin' && process.arch === 'arm64') {
+    return { resolver: macCliResolver, owner: new MacProcessOwner() };
+  }
+  throw new Error('Unsupported CLI platform');
+}

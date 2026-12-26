@@ -1,3 +1,5 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { trustSource } from './win32-trust';
@@ -7,14 +9,11 @@ import { trustSource } from './win32-trust';
 const bootstrap = `
 $ErrorActionPreference = 'Stop'
 try {
-  [Console]::Error.Write('load;')
-  Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.Web.Extensions.dll -TypeDefinition $env:EYES_HOST
-  [Console]::Error.Write('ready;')
+  $null = [Reflection.Assembly]::Load([Convert]::FromBase64String($env:EYES_HOST))
   [EyesHost]::Main()
   exit 0
 } catch {
   [Console]::Error.Write($_.Exception.GetBaseException().GetType().Name)
-  if ($_.Exception.Message -match 'CS[0-9]{4}') { [Console]::Error.Write($Matches[0]) }
   exit 1
 }
 `;
@@ -142,6 +141,32 @@ ${trustSource}
 }
 `;
 
+// Build once per service, never run a file from a shared temp directory.
+// Keep the resulting assembly only in memory, including across CLI launches.
+let assembly: string | undefined;
+function compile(root: string, profile: string, env: NodeJS.ProcessEnv) {
+  if (assembly) return assembly;
+  const dir = mkdtempSync(join(profile, 'AppData', 'Local', 'eyes-build-'));
+  try {
+    const source = join(dir, 'host.cs');
+    const output = join(dir, 'host.dll');
+    writeFileSync(source, program, { flag: 'wx' });
+    const compiler = join(root, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+    const result = spawnSync(compiler, ['/nologo', '/optimize+', '/target:library', '/platform:x64',
+      '/reference:System.Web.Extensions.dll', '/out:' + output, source], {
+      cwd: dir, shell: false, windowsHide: true, encoding: 'utf8', timeout: 15000, env,
+    });
+    if (result.status !== 0) {
+      const detail = result.stdout?.match(/CS[0-9]{4}/)?.[0] ?? (result.error as NodeJS.ErrnoException)?.code;
+      throw new Error('Windows supervisor compilation failed ' + (detail ?? result.status));
+    }
+    assembly = readFileSync(output).toString('base64');
+    return assembly;
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 4 });
+  }
+}
+
 export function supervisor(request: object) {
   const root = process.env.SystemRoot;
   if (process.platform !== 'win32' || process.arch !== 'x64' || !root || !/^[A-Za-z]:\\Windows$/i.test(root)) {
@@ -149,13 +174,19 @@ export function supervisor(request: object) {
   }
   const system = join(root, 'System32');
   const profile = homedir();
-  const temp = join(profile, 'AppData', 'Local', 'Temp');
+  const local = join(profile, 'AppData', 'Local');
+  const temp = join(local, 'Temp');
+  const env = {
+    SystemRoot: root, WINDIR: root, PATH: system, TEMP: temp, TMP: temp, USERPROFILE: profile,
+    LOCALAPPDATA: local, APPDATA: join(profile, 'AppData', 'Roaming'), SystemDrive: root.slice(0, 2),
+    PSModulePath: join(system, 'WindowsPowerShell', 'v1.0', 'Modules'),
+  };
   return {
     file: join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', bootstrap],
     options: {
       shell: false, windowsHide: true, cwd: system,
-      env: { EYES_HOST: program, EYES_META: JSON.stringify(request), SystemRoot: root, WINDIR: root, PATH: system, TEMP: temp, TMP: temp, USERPROFILE: profile },
+      env: { ...env, EYES_HOST: compile(root, profile, env), EYES_META: JSON.stringify(request) },
     },
   };
 }

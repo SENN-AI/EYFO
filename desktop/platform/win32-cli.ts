@@ -39,8 +39,8 @@ function inspect(name: CliName, roots: readonly string[], entry?: string): Windo
     ...host.options, stdio: ['ignore', 'pipe', 'pipe'], timeout: 15000, encoding: 'utf8',
   });
   if (result.status !== 0) {
-    const error = result.stderr?.trim().replace(/^load;ready;/, '') ?? '';
-    const stage = result.stderr?.match(/^(?:load;)?(?:ready;)?(?:[a-zA-Z]+Exception)?(?:CS[0-9]{4})?/)?.[0] ?? '';
+    const error = result.stderr?.trim() ?? '';
+    const stage = result.stderr?.match(/^[a-zA-Z]+Exception/)?.[0] ?? '';
     const code = Object.hasOwn(reasons, error) ? error : 'verification_failed ' + stage + ((result.error as NodeJS.ErrnoException)?.code ?? result.status);
     throw new Error(code + ' ' + (reasons[code] ?? '无法完成 Windows 安全检查') + '，请手选可信的同名 .exe 或停用');
   }
