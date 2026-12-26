@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { rejectProject } from '../../../desktop/platform/cli';
 import { digest } from '../agents/store';
+import type { Approval } from '../agents/hub';
 import { AuthorityError, hash, id, parse } from './command-guard';
 import { ApprovalGuard, prepare, slots, type Prepared, type Submission } from './approval-guard';
 import { TamperRecovery } from './tamper-recovery';
@@ -83,6 +84,9 @@ function view(state: State) {
   return { requestId: intent.requestId, slots: intent.slots, mode: intent.mode, status, results };
 }
 
+type Completion = Promise<ReturnType<typeof view> | undefined>;
+type TimeoutHandler = (completion: Completion) => void;
+
 export const externalWarning = '外部 CLI 自管，隔离、计费和防重无法保证。手动重跑可能重复计费，将新建请求与候选槽。';
 type External = {
   recovery: TamperRecovery; sensitive: boolean; isolationVerified: boolean;
@@ -99,7 +103,7 @@ export class BillingLedger {
   // Live evidence is issued only by the adapter return path. Serialized
   // summaries and caller-supplied completion objects cannot mint admission.
   readonly #proofs = new Map<string, {
-    fingerprint: string; recovery: TamperRecovery; provider: Provider; successes: Map<string, string>;
+    fingerprint: string; recovery: TamperRecovery; provider: WeakRef<Provider>; remaining: Set<string>; successes: Map<string, string>;
   }>();
 
   constructor(userData: string, projects: readonly string[], timeoutMs = 120_000) {
@@ -109,6 +113,27 @@ export class BillingLedger {
     mkdirSync(this.#root, { recursive: true, mode: 0o700 });
     this.#checkRoot();
     rejectProject(this.#root, projects);
+  }
+
+  // Drop live admission rights (including provider closures and decoded pixels).
+  // A late callback may still reconcile the durable receipt, never recreate proof.
+  hasLiveProof(requestId: string) { return this.#proofs.has(requestId); }
+  release(requestId: string) { this.#proofs.delete(requestId); }
+  dispose() { this.#proofs.clear(); }
+
+  // Successful slots retire at the engine. Failed slots retire directly on
+  // receipt, even when the final batch arrives via lookup with no receiver.
+  retireSlot(requestId: string, fingerprint: string, slot: string) {
+    const proof = this.#proofs.get(requestId);
+    if (proof?.fingerprint === fingerprint && proof.remaining.delete(slot) && !proof.remaining.size) {
+      this.release(requestId);
+    }
+  }
+
+  #retireFailed(state: State) {
+    for (const result of state.results) {
+      if (result.status === 'failed') this.retireSlot(state.intent.requestId, state.intent.fingerprint, result.slot);
+    }
   }
 
   #checkRoot() {
@@ -190,6 +215,7 @@ export class BillingLedger {
     const proof = this.#proofs.get(requestId);
     if (proof && state.intent.fingerprint === proof.fingerprint) {
       for (const r of result.results) if (r.status === 'success') proof.successes.set(r.slot, r.sha256);
+      this.#retireFailed(state);
     }
     return view(state);
   }
@@ -204,36 +230,61 @@ export class BillingLedger {
     if (state.intent.fingerprint !== fingerprint || result?.status !== 'success' || result.sha256 !== sha256) {
       throw conflict();
     }
+    ledger.#retireFailed(state);
     return { canceled: state.canceled };
   }
 
   // Stop waiting, not receiving. A late success is still appended by the
   // original handler and never triggers a second submission or adoption.
-  async #wait(requestId: string, send: () => Promise<Receipt | undefined>) {
+  async #wait(requestId: string, send: () => Promise<Receipt | undefined>, onTimeout?: TimeoutHandler) {
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<undefined>(resolve => {
-      timer = setTimeout(() => resolve(undefined), this.#timeoutMs);
-    });
     const receive = async () => {
       let answer;
       try { answer = await send(); }
       catch { return undefined; } // The service may have charged before disconnecting.
       return answer ? this.#record(requestId, answer) : undefined;
     };
-    try { return await Promise.race([receive(), timeout]); }
+    const completion = receive();
+    const timeout = new Promise<undefined>(resolve => {
+      timer = setTimeout(() => {
+        onTimeout?.(completion);
+        resolve(undefined);
+      }, this.#timeoutMs);
+    });
+    try { return await Promise.race([completion, timeout]); }
     finally { clearTimeout(timer); }
   }
 
   async reconcile(requestId: string, provider: Pick<Provider, 'mode' | 'lookup' | 'recipient' | 'tool' | 'identity'>) {
     const state = this.#require(requestId);
     const proof = this.#proofs.get(requestId);
-    if (state.intent.providerHash !== providerKey(provider) || (proof && proof.provider !== provider)) throw conflict();
+    if (state.intent.providerHash !== providerKey(provider) || (proof && proof.provider.deref() !== provider)) throw conflict();
+    this.#retireFailed(state);
     if (state.intent.mode === 'external' || state.stage === 'pre_submit_failed' || state.stage === 'intent'
       || state.results.length === state.intent.slots.length) return view(state);
     const answer = await this.#wait(requestId, () => provider.lookup(requestId));
     if (answer) return answer;
     if (state.stage === 'submitted') return view(this.#append(requestId, { kind: 'pending_verification' }).state);
     return this.inspect(requestId);
+  }
+
+  // A calibration is a single, text-only, explicitly approved verification
+  // request. It cannot assert raster evidence or mint live adoption rights.
+  async verifyImage(scope: Approval, generation: string, send: () => Promise<Receipt | undefined>,
+    onTimeout: TimeoutHandler) {
+    const { request, recipient, identity, fingerprint } = scope;
+    const { requestId, slot, adapter: tool } = request;
+    if (request.purpose !== 'verify' || request.role !== 'execution' || scope.count !== 1 ||
+      scope.inputs.length || request.transparent || request.cost !== 'unknown') throw conflict();
+    const claim = this.#append(requestId, parse(intent, {
+      kind: 'intent', mode: 'managed', requestId, slots: [slot], inputHash: request.intentVersion,
+      fingerprint: digest(JSON.stringify(['verify-image', fingerprint, generation])),
+      providerHash: providerKey({ mode: 'managed', tool, recipient, identity }),
+    }));
+    if (!claim.added) return view(claim.state);
+    this.#append(requestId, { kind: 'submitted' });
+    const answer = await this.#wait(requestId, send, onTimeout);
+    return answer ?? view(this.#append(requestId, { kind: 'pending_verification' }).state);
   }
 
   externalRun(count: 1 | 2 | 3) {
@@ -249,7 +300,7 @@ export class BillingLedger {
   }
 
   async submit(input: Submission, guard: ApprovalGuard, provider: Provider,
-    options: { external?: External; recovery?: TamperRecovery; beforeSubmit?: () => undefined } = {}) {
+    options: { external?: External; recovery?: TamperRecovery; beforeSubmit?: () => undefined; onTimeout?: TimeoutHandler } = {}) {
     const old = this.#read(input.execution.requestId).state;
     if (old) {
       guard.invalidate();
@@ -285,8 +336,9 @@ export class BillingLedger {
       return view(this.#append(requestId, { kind: 'pre_submit_failed' }).state);
     }
     this.#append(requestId, { kind: 'submitted' });
-    if (recovery) this.#proofs.set(requestId, { fingerprint, recovery, provider, successes: new Map() });
-    const answer = await this.#wait(requestId, () => provider.submit(prepared));
+    if (recovery) this.#proofs.set(requestId, { fingerprint, recovery, provider: new WeakRef(provider),
+      remaining: new Set(slots), successes: new Map() });
+    const answer = await this.#wait(requestId, () => provider.submit(prepared), options.onTimeout);
     return answer ?? this.reconcile(requestId, provider);
   }
 }

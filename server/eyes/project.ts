@@ -1,14 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readFile, readdir } from 'node:fs/promises';
-import { publishOnce } from './atomic-file';
+import { inspectPublished, PublicationPending, publishOnce, readPublished, checkBoardPublication } from './atomic-file';
 import sharp from 'sharp';
+import { processExists } from '../../desktop/platform/process';
 import { projectPaths, rendererFile } from '../../desktop/platform';
 import { createBlankSnapshot } from '../local-store/snapshot-store';
 import { renderBoardThumbnail } from '../board-thumbnail-service';
 import { publishExecutionEvent } from '../execution-events';
 import { assetPath, boardId, executionId, projectId } from './routes';
 import type { BoardSnapshot } from '../../src/core/types';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { edit, type Edit } from '../../src/eyes/commands';
 
@@ -35,7 +36,39 @@ export async function readSafe(file: string) {
   return readFile(file);
 }
 
+export class NewerBoard extends Error {
+  constructor(readonly schemaVersion: number) { super('unsupported board'); }
+}
+
+// Every sheet passes through here, including non-active sheets opened from
+// the library. Do not initialize directories or unlink anything in preflight.
+async function existingHead(workspace: string) {
+  if (!isAbsolute(workspace)) throw new Error('absolute workspace required');
+  const projects = join(workspace, 'projects');
+  const root = join(projects, projectId);
+  for (const dir of [workspace, projects, root]) {
+    const info = await lstat(dir).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!info) return;
+    if (!info.isDirectory()) throw new Error('unsafe workspace');
+  }
+  const names = await readdir(root);
+  const versions = names.filter(name => /^board-\d{10}\.json$/.test(name)).sort();
+  if (!versions.length && !names.includes('snapshot.json')) return;
+  const name = versions.at(-1) ?? 'snapshot.json';
+  const file = join(root, name);
+  const checked = await inspectPublished(file);
+  const reconcile = await checkBoardPublication(file, checked);
+  const version = JSON.parse(checked.bytes.toString())?.schemaVersion;
+  if (Number.isSafeInteger(version) && version > 1) throw new NewerBoard(version);
+  if (version !== 1) throw new Error('unsupported board');
+  if (versions.some((item, index) => Number(item.slice(6, 16)) !== index + 1)) throw new Error('missing version');
+  return { checked, reconcile, revision: versions.length };
+}
+
 export async function openProject(workspace: string) {
+  const existing = await existingHead(workspace);
   const files = await projectPaths(workspace);
   const now = new Date().toISOString();
   const initial = createBlankSnapshot({
@@ -45,16 +78,13 @@ export async function openProject(workspace: string) {
       createdAt: now, updatedAt: now,
     },
   });
-  const saved = await publishOnce(files.snapshot, Buffer.from(JSON.stringify(initial)));
   // Publish immutable, consecutively numbered versions. Two instances racing for
   // the same slot cannot overwrite each other, even across process boundaries.
   const root = dirname(files.snapshot);
-  const revisionFiles = (await readdir(root)).filter(name => /^board-\d{10}\.json$/.test(name)).sort();
-  let revision = revisionFiles.length;
+  let revision = existing?.revision ?? 0;
   const revisionPath = (n: number) => join(root, 'board-' + String(n).padStart(10, '0') + '.json');
   const currentPath = () => revision ? revisionPath(revision) : files.snapshot;
-  if (revision && basename(currentPath()) !== revisionFiles.at(-1)) throw new Error('missing version');
-  let head = revision ? await readSafe(currentPath()) : saved;
+  let head = existing ? existing.checked.bytes : await publishOnce(files.snapshot, Buffer.from(JSON.stringify(initial)));
   let snapshot = JSON.parse(head.toString()) as BoardSnapshot;
   if (snapshot.schemaVersion !== 1 || snapshot.project.projectId !== projectId
     || snapshot.board.projectId !== projectId || snapshot.board.boardId !== boardId
@@ -83,19 +113,36 @@ export async function openProject(workspace: string) {
 
   const assetFile = (id: string, thumbnail: boolean) =>
     join(dirname(files.preview), id + (thumbnail ? '.webp' : '.bin'));
+  async function verifiedAsset(asset: BoardSnapshot['assets'][number], thumbnail: boolean) {
+    const record = asset as { sha256?: string; thumbnailSha256?: string };
+    const bytes = await readPublished(assetFile(asset.assetId, thumbnail));
+    if (digest(bytes) !== (thumbnail ? record.thumbnailSha256 : record.sha256)) throw new Error('asset conflict');
+    return bytes;
+  }
+  async function verifyAssets(board: BoardSnapshot) {
+    for (const asset of board.assets) {
+      await verifiedAsset(asset, false);
+      await verifiedAsset(asset, true);
+    }
+  }
+  if (existing) await existing.reconcile(() => verifyAssets(snapshot));
+
   async function readAsset(id: string, thumbnail: boolean) {
-    if (!assetIdPattern.test(id) || !snapshot.assets.some(asset => asset.assetId === id)) throw new Error('unknown asset');
+    const asset = snapshot.assets.find(item => item.assetId === id);
+    if (!assetIdPattern.test(id) || !asset) throw new Error('unknown asset');
     await projectPaths(workspace);
-    return readSafe(assetFile(id, thumbnail));
+    return verifiedAsset(asset, thumbnail);
   }
 
   const past: BoardSnapshot[] = [];
   const future: BoardSnapshot[] = [];
   let writing = false;
+  let quarantined = false;
   // Only a service-side candidate lookup may supply an adoption pointer.
   type Import = Extract<Edit, { kind: 'import' }>;
-  type Action = z.infer<typeof canvasEdit> | (Import & { adoption: string });
+  type Action = z.infer<typeof canvasEdit> | (Import & { adoption: string; expectedHash: string });
   async function apply(expected: string, action: Action, active: () => boolean) {
+    if (quarantined) throw new PublicationPending();
     if (writing || expected !== snapshot.board.updatedAt || snapshot.layers[0].locked !== false) {
       throw new Error('conflict or lock');
     }
@@ -131,8 +178,12 @@ export async function openProject(workspace: string) {
         return index;
       }
       if (action.kind === 'import') {
-        if ('adoption' in action) Object.assign(next.board, { selectedCandidateId: action.adoption });
         const bytes = Buffer.from(action.bytes, 'base64');
+        const sha256 = digest(bytes);
+        if ('adoption' in action) {
+          if (sha256 !== action.expectedHash) throw new Error('adoption digest mismatch');
+          Object.assign(next.board, { selectedCandidateId: action.adoption, selectedCandidateSha256: sha256 });
+        }
         const magic = bytes.subarray(0, 12).toString('hex');
         if (!/^(ffd8ff|89504e470d0a1a0a|52494646.{8}57454250)/.test(magic)) throw new Error('unsupported image');
         const input = sharp(bytes, { limitInputPixels: 48_000_000 });
@@ -141,10 +192,9 @@ export async function openProject(workspace: string) {
           throw new Error('unsupported image');
         }
         const thumb = await input.autoOrient().resize(384, 384, { fit: 'inside', withoutEnlargement: true }).webp().toBuffer();
-        const sha256 = digest(bytes);
         const assetId = 'img_' + sha256.slice(0, 32);
         for (const [file, data] of [[assetFile(assetId, false), bytes], [assetFile(assetId, true), thumb]] as const) {
-          if (!active() || !(await publishOnce(file, data)).equals(data)) throw new Error('asset conflict');
+          if (!active() || !(await publishOnce(file, data, active)).equals(data)) throw new Error('asset conflict');
         }
         const record = {
           assetId, projectId, kind: 'image', storageProvider: 'local', mimeType: 'image/' + format,
@@ -193,8 +243,15 @@ export async function openProject(workspace: string) {
         }
       }
       const bytes = Buffer.from(JSON.stringify(next));
-      if (!(await readSafe(currentPath())).equals(head) || !active()
-        || !(await publishOnce(revisionPath(revision + 1), bytes)).equals(bytes)) throw new Error('stale version');
+      const verifyInputs = async () => {
+        await verifyAssets(next);
+        if (!(await readPublished(currentPath())).equals(head)) throw new Error('stale version');
+      };
+      const baseline = { name: basename(currentPath()), revision, sha256: digest(head) };
+      const publication = { previous: baseline, verifyInputs, processExists };
+      if (!active() || !(await publishOnce(revisionPath(revision + 1), bytes, active, publication)).equals(bytes)) {
+        throw new Error('stale version');
+      }
       if (action.kind === 'contentLock' || 'adoption' in action) {
         past.length = future.length = 0;
       } else if (action.kind === 'undo') {
@@ -210,6 +267,9 @@ export async function openProject(workspace: string) {
       revision++;
       snapshot = next;
       return snapshot;
+    } catch (error) {
+      if (error instanceof PublicationPending) quarantined = true;
+      throw error;
     } finally {
       writing = false;
     }
@@ -219,7 +279,7 @@ export async function openProject(workspace: string) {
   const imagePath = (hash: string) => join(dirname(files.preview), 'candidate-' + hash + '.png');
 
   async function candidate(id: string) {
-    const record = candidateRecord.parse(JSON.parse((await readSafe(recordPath(id))).toString()));
+    const record = candidateRecord.parse(JSON.parse((await readPublished(recordPath(id))).toString()));
     if (record.id !== id) throw new Error('candidate mismatch');
     return record;
   }
@@ -233,7 +293,7 @@ export async function openProject(workspace: string) {
   async function candidateImage(id: string) {
     await projectPaths(workspace);
     const { sha256 } = await candidate(id);
-    const bytes = await readSafe(imagePath(sha256));
+    const bytes = await readPublished(imagePath(sha256));
     if (digest(bytes) !== sha256) throw new Error('candidate image changed');
     return bytes;
   }

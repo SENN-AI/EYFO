@@ -10,7 +10,7 @@ import type { BoardSnapshot } from '../core/types';
 import type { Edit } from './commands';
 import { Home, Tabs, type Navigate } from './Home';
 import { Shortcuts } from './LayerPicker';
-import { importImage, inlineText, post, type Library, type Pair, type Role } from './workbench';
+import { importImage, inlineText, operationError, post, type Library, type Pair, type Role } from './workbench';
 import { compositionGuard, keyIntent, shortcutLabel } from './input';
 import './paper.css';
 
@@ -252,13 +252,13 @@ function Canvas({ initial, library, idea, switchTo }: Session & { switchTo(value
       const response = await post('library', { ...scope, version: latest.current.board.updatedAt, action: { kind, id } });
       const result = await response.json();
       switchTo({ initial: result.snapshot, library: result.library, idea });
-    }).catch(() => { setError('切换失败，请重试'); setBusy(false); });
+    }).catch(error => { setError(operationError(error, '切换失败，请重试')); setBusy(false); });
   };
   function remember(pair: Pair) {
     const save = preferences.current.then(async () => {
       await post('library', { ...scope, version: latest.current.board.updatedAt, action: { kind: 'pair', pair } });
     });
-    preferences.current = save.catch(() => setError('组合未保存'));
+    preferences.current = save.catch(error => setError(operationError(error, '组合未保存')));
     return save;
   }
   function toggle(name: string) { setPanel(value => value === name ? '' : name); }
@@ -276,7 +276,7 @@ function Canvas({ initial, library, idea, switchTo }: Session & { switchTo(value
       await queue.current;
       const response = await post('export', { ...scope, version: latest.current.board.updatedAt, target });
       setExported(await response.json());
-    } catch { setError('无法导出，请检查文字溢出、画布范围或原图'); }
+    } catch (error) { setError(operationError(error, '无法导出，请检查文字溢出、画布范围或原图')); }
     finally { setBusy(false); }
   }
   // Avoid invalidating every card during viewport and position changes.

@@ -74,6 +74,9 @@ export interface ImageEvent {
 }
 
 export interface ExecutionAdapter extends Adapter {
+  // The desktop gallery stores byte-identical PNGs. Apply that contract at
+  // decode, before recording a successful event or upgrading capabilities.
+  outputFormat?: 'png';
   raster: 'text_only' | 'native_tool';
   features: readonly Feature[];
   acceptsReference?: boolean;
@@ -112,7 +115,8 @@ export function approvalFor(request: Request, adapter: Adapter) {
   return prepare(request, adapter).approval;
 }
 
-async function decode(event: ImageEvent, run: Run, needed: Feature[], approval: Approval, submittedAt: number) {
+async function decode(event: ImageEvent, run: Run, needed: Feature[], approval: Approval, submittedAt: number,
+  requiredFormat?: ExecutionAdapter['outputFormat']) {
   if (event?.type !== 'imageGeneration' || !event.eventId?.trim() || event.requestId !== run.request.requestId
     || !event.savedPath || !isAbsolute(event.savedPath)
     || needed.some(key => !event.evidence.includes(key))) throw new Error('Invalid event');
@@ -130,7 +134,8 @@ async function decode(event: ImageEvent, run: Run, needed: Feature[], approval: 
   if (approval.inputs.some(input => input.hash === hash)) throw new Error('Echoed input');
   const image = sharp(bytes, { failOn: 'warning', limitInputPixels: 24_000_000 });
   const { format, pages } = await image.metadata();
-  if (!['png', 'jpeg', 'webp'].includes(format) || (pages ?? 1) !== 1) throw new Error('Invalid raster');
+  if (!['png', 'jpeg', 'webp'].includes(format) || (requiredFormat && format !== requiredFormat)
+    || (pages ?? 1) !== 1) throw new Error('Invalid raster');
   const { info, data } = await image.ensureAlpha().raw().toBuffer({ resolveWithObject: true });
   if (!data.length || !info.width || !info.height) throw new Error('Empty image');
   let visible = false;
@@ -263,7 +268,7 @@ export class AgentHub {
         const event = await writer!.generate(run);
         signal.throwIfAborted();
         if (!submitted) throw new Error('Missing submission');
-        const { bytes, format, ...meta } = await decode(event, run, needed, approval, submittedAt);
+        const { bytes, format, ...meta } = await decode(event, run, needed, approval, submittedAt, writer!.outputFormat);
         signal.throwIfAborted();
         adapter.tool.check(profile);
         if (!this.store.claim('event:' + event.eventId, meta.hash)) throw new Error('Replayed event');

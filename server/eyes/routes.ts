@@ -1,6 +1,7 @@
 export const sessionHeader = 'x-eyes-session';
 export const projectId = 'proj_eyes';
 export const boardId = 'board_eyes';
+export const candidateCommand = '/api/eyes/submit-candidate';
 export const executionId = 'image-check';
 export const assetPath = `/api/local/assets/${projectId}/${executionId}/preview.png`;
 export const thumbnailPath = `/api/local/boards/${projectId}/${boardId}/thumbnail.webp`;
@@ -28,7 +29,7 @@ export function allowedRoute(method: string, url: URL): boolean {
     return false;
   }
   if (method === 'POST') {
-    return pathname === '/api/eyes/export' || pathname === '/api/eyes/library' || pathname === '/api/eyes/generation' || pathname === '/api/eyes/canvas' || pathname === '/api/eyes/inspect'
+    return pathname === candidateCommand || pathname === '/api/eyes/export' || pathname === '/api/eyes/library' || pathname === '/api/eyes/generation' || pathname === '/api/eyes/canvas' || pathname === '/api/eyes/inspect'
       || pathname === '/api/eyes/image-check' || pathname === '/api/local/agent/runtime/turn';
   }
   if (method !== 'GET') return false;
