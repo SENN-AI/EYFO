@@ -8,7 +8,7 @@ import { supervisor } from './win32-host';
 type StopReason = 'timeout' | 'canceled';
 
 // ChildProcess.kill can throw or synchronously emit 'error'. Latch before
-// entering the OS operation and keep one bounded completion path in either case.
+// entering the OS operation. A later cancel/close may retry after the deadline.
 export function terminationGate(send: () => boolean, expired: () => void) {
   let requested = false;
   let deadline: NodeJS.Timeout | undefined;
@@ -16,7 +16,10 @@ export function terminationGate(send: () => boolean, expired: () => void) {
     request() {
       if (requested) return;
       requested = true;
-      deadline = setTimeout(expired, 2000);
+      deadline = setTimeout(() => {
+        requested = false;
+        expired();
+      }, 2000);
       try { return send(); } catch { return false; }
     },
     clear() { clearTimeout(deadline); },
@@ -43,18 +46,15 @@ export class WindowsProcessOwner implements ProcessOwner {
     let resolve!: (result: Awaited<ManagedTask['done']>) => void;
     const done: ManagedTask['done'] = new Promise(settle => { resolve = settle; });
     const finish = (code: number | null) => {
-      child.off('close', finish);
       clearTimeout(timer);
       termination.clear();
       this.jobs.delete(id);
       resolve(failed ? 'failed' : reason ?? (code === 0 ? 'completed' : 'failed'));
     };
     const termination = terminationGate(() => child.kill('SIGKILL'), () => {
+      // A missed deadline is not proof of exit. Retain the referenced handle,
+      // streams and task ID until ChildProcess emits close (including spawn failure).
       failed = true;
-      child.stdout.destroy();
-      child.stdin.destroy();
-      child.unref();
-      finish(null);
     });
     const stop = (why?: StopReason) => {
       if (child.exitCode !== null || child.signalCode !== null) return;
