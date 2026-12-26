@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import {
   mkdtemp,
-  stat,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { assertPrivateFile } from './assert-private-file-test-helper';
 import {
   PluginProfileStore,
   pluginProfileStateFile,
@@ -57,10 +57,7 @@ assert.deepEqual(
   await new PluginProfileStore(packagesRoot).read(),
   inherited,
 );
-assert.equal(
-  (await stat(path.join(packagesRoot, pluginProfileStateFile))).mode & 0o777,
-  0o600,
-);
+await assertPrivateFile(path.join(packagesRoot, pluginProfileStateFile));
 await assert.rejects(
   store.update({
     boardId: null,

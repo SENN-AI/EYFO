@@ -1,0 +1,87 @@
+name: EYES CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    name: EYES / ${{ matrix.os }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+            platform: darwin
+          - os: windows-2025
+            arch: x64
+            platform: win32
+    steps:
+      # Preserve bytes in integrity-checked package fixtures on both runners.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          architecture: ${{ matrix.arch }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Verify runner and revision
+        shell: bash
+        run: |
+          echo "RUNNER_OS=$RUNNER_OS RUNNER_ARCH=$RUNNER_ARCH SHA=$GITHUB_SHA"
+          node --version
+          npm --version
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(node -p process.versions.node)" = "$(cat .nvmrc)"
+          test "$(node -p process.platform)" = "${{ matrix.platform }}"
+          test "$(node -p process.arch)" = "${{ matrix.arch }}"
+          test "$RUNNER_ARCH" = "${{ matrix.arch == 'arm64' && 'ARM64' || 'X64' }}"
+      - run: npm ci
+      - name: Check sharp lock entries and load native binary
+        shell: bash
+        run: |
+          node --input-type=commonjs <<'NODE'
+          const assert = require('node:assert/strict')
+          const { packages } = require('./package-lock.json')
+          const sharp = require('sharp')
+          const target = process.platform + '-' + process.arch
+          const names = ['@img/sharp-' + target]
+          if (process.platform === 'darwin') names.push('@img/sharp-libvips-' + target)
+          for (const name of names) {
+            const locked = packages['node_modules/' + name]
+            const installed = require(name + '/package')
+            assert.deepEqual(locked.os, [process.platform])
+            assert.deepEqual(locked.cpu, [process.arch])
+            assert.equal(installed.version, locked.version)
+            console.log(name, installed.version, locked.os, locked.cpu)
+          }
+          assert.equal(sharp.versions.sharp, packages['node_modules/sharp'].version)
+          assert.ok(require.cache[require.resolve(names[0] + '/sharp.node')])
+          console.log('sharp', sharp.versions.sharp, 'libvips', sharp.versions.vips)
+          NODE
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm run host-kit:test
+      - run: npm run workspace-shell-v0:test
+      - run: npm run execution-output-selection-v0:test
+      - run: npm run codex-app-server:test
+      - run: npm run artifact-v0:test
+      - run: npm run generation-task-workbench-v0:test
+      - run: npm run board-mutation-serialization:test
+      - run: npm run snapshot-safety:test
+      - run: npm run mcp:test
+        env:
+          RETAKE_WORKSPACE_DIR: .retake-test
+      - run: npm run plugin:package:test
+      - run: npm run declarative-package-v0:test
+      # T25: append Windows x64 packaging and bundled-runtime self-check here.

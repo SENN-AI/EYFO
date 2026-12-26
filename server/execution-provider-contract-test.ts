@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createBlockRecord } from '../src/core/blockFactory';
 import { textDocumentCapabilityIds } from '../src/core/capabilityRegistry';
@@ -25,6 +25,7 @@ import {
   saveExecutionDefault,
   updateExecutionConnection,
 } from './local-store/execution-provider-store';
+import { assertPrivateFile } from './assert-private-file-test-helper';
 import { retakeRoot } from './local-store/context';
 
 assert.ok(retakeRoot.endsWith('.retake-test-providers'), 'Provider tests must use the disposable provider workspace.');
@@ -562,8 +563,7 @@ assert.equal(seedreamConnection.connectionId in credentialsAfterDelete.credentia
 
 const metadataText = await readFile(path.join(retakeRoot, 'settings', 'execution-connections.json'), 'utf8');
 assert.equal(metadataText.includes('secret'), false, 'Connection metadata must not contain API keys.');
-const credentialStat = await stat(path.join(retakeRoot, 'settings', 'credentials.json'));
-assert.equal(credentialStat.mode & 0o777, 0o600, 'Local credential file must be owner-only.');
+await assertPrivateFile(path.join(retakeRoot, 'settings', 'credentials.json'), 'Local credential file must be owner-only.');
 
 await rm(retakeRoot, { recursive: true, force: true });
 console.log('execution provider contract passed');
