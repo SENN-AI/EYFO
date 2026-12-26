@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { projectPaths } from '../../desktop/platform';
 import { finishRegistration, inspectPublished, publishOnce, readPublished } from './atomic-file';
 import { digest } from './agents/store';
+import { verifyCandidatePng } from './portable/project-contract';
 import { contentVersion, region, type Project } from './selection';
 
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
@@ -37,6 +38,7 @@ export function gallery(workspace: string, project: Project) {
   async function verifiedImage(id: string, sha256: string) {
     const bytes = await readPublished(await path(id, '.png'));
     if (digest(bytes) !== sha256) throw new Error('Candidate changed');
+    await verifyCandidatePng(bytes);
     return bytes;
   }
   async function displayImage(board: Board, record: Candidate) {
@@ -63,6 +65,7 @@ export function gallery(workspace: string, project: Project) {
     const image = await path(id, '.png');
     const stored = await inspectPublished(image);
     if (digest(stored.bytes) !== entry.hash) throw new Error('Candidate changed');
+    await verifyCandidatePng(stored.bytes);
     await readPublished(image, stored.owner, stored.bytes);
     await save(id, '.json', Buffer.from(JSON.stringify(entry)));
     await finishRegistration(marker, bytes);
@@ -73,6 +76,7 @@ export function gallery(workspace: string, project: Project) {
     async register(raw: Candidate, bytes: Buffer) {
       const entry = receipt.parse(raw);
       if (entry.reviewInput !== entry.hash || digest(bytes) !== entry.hash) throw new Error('Invalid result');
+      await verifyCandidatePng(bytes);
       const data = Buffer.from(JSON.stringify(entry));
       const file = await path(entry.id, '.json');
       const existing = await readPublished(file).catch(error => {

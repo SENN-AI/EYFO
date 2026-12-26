@@ -3,7 +3,7 @@ import type { Options, Tool } from '../../src/eyes/workbench';
 import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import sharp from 'sharp';
+import { verifyCandidatePng } from './portable/project-contract';
 import { z } from 'zod';
 import { generationHost, localOpinion } from '../../desktop/platform/generation';
 import { AgentHub, AgentStore, codexAdapters, discover, discoverCodex } from './agents';
@@ -215,7 +215,18 @@ export function generationService(workspace: string, project: Project, factory =
   let stage = '';
   let closed = false;
   let pending: { approval: string; until: number; run: Decision; change?: (change: Change) => Promise<unknown> } | undefined;
-  let confirming: { approval: string; canceled: boolean } | undefined;
+  type Confirmation = { approval: string; canceled: boolean; submitted?: { requestId: string; retain(): void } };
+  let confirming: Confirmation | undefined;
+  // Install the withdrawal action only after the durable billing fence has
+  // succeeded, in the same synchronous turn as the adapter's actual send.
+  function trackSubmission(requestId: string, gate: SubmissionGate, retain: () => void): SubmissionGate {
+    const decision = confirming;
+    return claim => {
+      if (!decision || decision !== confirming || decision.canceled) throw approvalRequired();
+      gate(claim);
+      decision.submitted = { requestId, retain };
+    };
+  }
   let expiry: ReturnType<typeof setTimeout> | undefined;
   function invalidate() {
     clearTimeout(expiry);
@@ -252,9 +263,15 @@ export function generationService(workspace: string, project: Project, factory =
   // A timed-out submit still owns the only callback for its validated image.
   // Keep it until settlement. The observer never submits, reviews or adopts.
   const lateTasks = new Set<Promise<void>>();
+  const lateConfirmations = new Map<string, Confirmation>();
   const lateFailures = new Set<string>();
   function follow(requestId: string, work: Promise<void>) {
-    const task = work.catch(() => { lateFailures.add(requestId); }).finally(() => lateTasks.delete(task));
+    const decision = confirming;
+    if (decision?.submitted?.requestId === requestId) lateConfirmations.set(decision.approval, decision);
+    const task = work.catch(() => { lateFailures.add(requestId); }).finally(() => {
+      lateTasks.delete(task);
+      if (decision) lateConfirmations.delete(decision.approval);
+    });
     lateTasks.add(task);
   }
 
@@ -307,23 +324,23 @@ export function generationService(workspace: string, project: Project, factory =
           const bytes = await readSafe(file);
           await recovery.inspect({ bytes, baseline, sha256: output.hash });
           const clean = recovery.candidate(output.hash);
-          if ((await sharp(clean.bytes).metadata()).format !== outputFormat) throw unsupported();
+          await verifyCandidatePng(clean.bytes);
           await candidates.register({ schemaVersion: 1, id: slot, createdAt: new Date().toISOString(), base,
             inputs: [], intent, execution, ...output, reviewInput: output.hash, reader: input.reader,
             writer: input.writer }, clean.bytes);
         }
         stage = 'generate';
         const receipt = await ledger.verifyImage(scope, evidence.generation, async submitted => {
-          const result = await hub.run(request, submitted);
+          const result = await hub.run(request, trackSubmission(requestId, submitted, () => ledger.cancel(requestId)));
           if (result.reason === 'codex_auth_binding_failed') return { preflight: result.reason };
           image = result.candidate;
           if (result.status === 'pending_verification') return undefined;
           return { requestId, results: [image ? { slot, status: 'success', sha256: image.hash } : { slot, status: 'failed' }] };
         }, completion => {
           late = true;
-          follow(requestId, completion.then(async settled => { if (settled?.status === 'completed') await keep(); }));
+          follow(requestId, completion.then(async settled => { if (settled?.results.some(r => r.status === 'success')) await keep(); }));
         });
-        if (late || receipt.status !== 'completed') return { status: late ? 'pending_verification' : receipt.status, requestId, reason: receipt.reason };
+        if (late || !receipt.results.some(r => r.status === 'success')) return { status: late ? 'pending_verification' : receipt.status, requestId, reason: receipt.reason };
         await keep();
         return { status: 'image_verified', requestId };
       }) };
@@ -349,10 +366,10 @@ export function generationService(workspace: string, project: Project, factory =
         const bytes = await readSafe(file);
         await recovery.inspect({ baseline, bytes, sha256: output.hash });
         const image = recovery.candidate(output.hash);
-        if ((await sharp(image.bytes).metadata()).format !== outputFormat) throw new AuthorityError('invalid_artifact', '请核对图片');
+        await verifyCandidatePng(image.bytes);
         if (approval) {
           engine.receiver(requestId, id, 'cli')(output.hash);
-        } else calibrationImages.set(id, output.hash);
+        } else if (!confirming?.canceled) calibrationImages.set(id, output.hash);
         recovery.beforeSubmit();
         const entry: Candidate = { schemaVersion: 1, id, createdAt: new Date().toISOString(),
           base, inputs: manifest.map(({ id, role, crop, assetId, source, hash }) =>
@@ -376,7 +393,10 @@ export function generationService(workspace: string, project: Project, factory =
         ...submission.execution, generation: current.generation,
         adapterPreflight: true,
         async submit(prepared, submitted) {
-          result = await draw(prepared.prompt, submitted);
+          result = await draw(prepared.prompt, trackSubmission(requestId, submitted, () => {
+            engine.cancel(requestId);
+            ledger.cancel(requestId);
+          }));
           if (result.reason === 'codex_auth_binding_failed') return { preflight: result.reason };
           if (result.status === 'pending_verification') return undefined;
           return { requestId, results: [result.candidate
@@ -389,7 +409,7 @@ export function generationService(workspace: string, project: Project, factory =
         timedOut = true;
         engine.cancel(requestId);
         follow(requestId, completion.then(async settled => {
-          if (settled?.status === 'completed' && result?.candidate) await register(result.candidate);
+          if (settled?.results.some(r => r.status === 'success') && result?.candidate) await register(result.candidate);
         }).finally(() => ledger.release(requestId)));
       }, beforeSubmit() {
         if (!live() || closed) throw approvalRequired();
@@ -400,7 +420,7 @@ export function generationService(workspace: string, project: Project, factory =
         throw error;
       });
       if (timedOut) return { done: { status: 'pending_verification', requestId } };
-      if (receipt.status !== 'completed') {
+      if (!receipt.results.some(r => r.status === 'success')) {
         ledger.release(requestId);
         recovery.beforeSubmit();
         return { done: { status: receipt.status, reason: receipt.reason } };
@@ -413,6 +433,7 @@ export function generationService(workspace: string, project: Project, factory =
     if (!result?.candidate) return { done: { status: result?.status ?? 'pending_verification' } };
     const output = result.candidate;
     await register(output);
+    if (confirming?.canceled) return { done: { status: 'submitted', requestId } };
     const actual = result.actualModel;
     const comparison = modelComparison(plan, actual && actual !== 'unknown' && /^[\w.-]{1,80}$/.test(actual)
       ? { model: { verified: true, value: actual } } : undefined);
@@ -420,6 +441,7 @@ export function generationService(workspace: string, project: Project, factory =
   }
 
   async function direct(board: Board, prompt: string, session: () => boolean) {
+    if (locked(board)) throw new AuthorityError('locked', '画布或图层已锁定，请先解锁再生图');
     let host: Runtime;
     let writer: ExecutionAdapter;
     try {
@@ -438,19 +460,18 @@ export function generationService(workspace: string, project: Project, factory =
     const slot = randomUUID();
     const recipient = writer.recipient;
     const { recovery, baseline, isHead } = await protect(workspace, board, []);
-    const { intentVersionId: intent } = await versions.confirmIntent({
+    const staged = versions.stageDrawing({
       projectId, boardId, group: 'canvas', rulesVersion: base, task: prompt, selection: [],
       hardLocks: [], activePreferences: [], copySlots: [], aspectRatio: { width: 1, height: 1 },
       skill: { id: 'canvas', version: 'v1' }, template: null, checklist: ['imageGeneration'], transparent: false,
-    });
-    const { executionVersionId: execution } = await versions.saveExecution({
-      intentVersionId: intent, adapterId: writer.id, requested: { model, tier: 'unknown' },
+    }, {
+      adapterId: writer.id, requested: { model, tier: 'unknown' },
       actual: { model: 'unknown', tier: 'unknown' }, finalPrompt: prompt,
       parameterMapping: { size: { aspectRatio: '1:1' }, inputs: [], transparent: false },
       previousExecutionVersionId: null, promptDiff: [], outputSlots: [slot], candidateCount: 1, cost: 'unknown',
       authorizationScope: { recipient, inputs: [], count: 1, tier: 'unknown', cost: 'unknown' },
     });
-    const { requestId } = await versions.bind(execution, 'execution', slot);
+    const { intent, execution, requestId } = staged;
     if (project.currentVersion() !== board.board.updatedAt) throw stale();
     const target = service.track(board, canvasSource);
     const submission: Submission = {
@@ -479,6 +500,9 @@ export function generationService(workspace: string, project: Project, factory =
     check();
     return { step: 'generate', writer: recipient, model, prompt, count: 1, cost: 'unknown', inputs: [],
       firstVerification, purpose, intent, execution, requestId, approval: offer(async live => {
+        check();
+        if (!live()) throw approvalRequired();
+        await staged.confirm();
         check();
         const drawing = await submitDrawing({ service, submission, target, source: canvasSource, manifest: [],
           guard, approval, writer, readerName: null, recovery, baseline, intent, live,
@@ -579,6 +603,9 @@ export function generationService(workspace: string, project: Project, factory =
               approvalFor(request, adapter).fingerprint !== expected) throw approvalRequired();
             recovery.beforeSubmit();
             turn.submitted();
+            if (confirming && (step === 'read' || step === 'calibrate')) {
+              confirming.submitted = { requestId, retain: () => calibrationImages.delete(id) };
+            }
           } };
         }
         hub.registerUnderstanding({ ...pair.reader, analyze: turn => pair.reader.analyze(checked(turn)) });
@@ -592,6 +619,7 @@ export function generationService(workspace: string, project: Project, factory =
       }
       const read = await run('read', pair, prompt, images, intent, active);
       if (!read.text) return { status: read.status };
+      if (!active() || closed) return { status: 'submitted' };
       const text = opinion(read.text);
       if (!text) throw new Error('Empty text');
       await save('-answer', { intent, hash: digest(text) });
@@ -705,6 +733,11 @@ export function generationService(workspace: string, project: Project, factory =
     guardCommand(agent ?? human(target), { ...target, kind: 'adopt', group: 'background',
       expected: digest(version), candidateId: record.hash },
     { ...target, version: digest(board.board.updatedAt), locked: locked(board) });
+    // Do not let a concurrent UI request reserve a still-withdrawable slot
+    // during publication or the optional review.
+    if (confirming?.submitted && service?.runs.get(confirming.submitted.requestId)?.slot === id) {
+      throw new AuthorityError('request_conflict', '请求仍在处理中，请等待结果');
+    }
     const find = () => service?.engine.candidates().find(c => c.slot === id && c.sha256 === record.hash);
     const candidate = find();
     // Disk summaries alone never restore live admission rights after restart.
@@ -788,9 +821,15 @@ export function generationService(workspace: string, project: Project, factory =
       }
       if (input.operation === 'samples') return samples();
       if (input.operation === 'adopt') return adopt(input.id, input.version, active, agent, input.position);
-      if (input.operation === 'decline' && confirming?.approval === input.approval) {
-        confirming.canceled = true;
-        return { status: 'declined' };
+      const decisionToCancel = input.operation === 'decline'
+        ? (confirming?.approval === input.approval ? confirming : lateConfirmations.get(input.approval)) : undefined;
+      if (decisionToCancel) {
+        const decision = decisionToCancel;
+        if (!decision.canceled) {
+          decision.canceled = true;
+          decision.submitted?.retain();
+        }
+        return decision.submitted ? { status: 'submitted', requestId: decision.submitted.requestId } : { status: 'declined' };
       }
       if (busy) throw new AuthorityError('request_conflict', '正在执行，请勿重复提交');
       // A delayed decline for an older preview cannot cancel a newer offer.
@@ -817,8 +856,14 @@ export function generationService(workspace: string, project: Project, factory =
           if (!approved.change) throw approvalRequired();
           return await approved.change(input.change);
         }
-        const decision = confirming = { approval: input.approval, canceled: false };
-        return await approved.run(() => active() && !decision.canceled && Date.now() < approved.until);
+        const decision: Confirmation = { approval: input.approval, canceled: false };
+        confirming = decision;
+        const result = await approved.run(() => active() && !decision.canceled && Date.now() < approved.until);
+        if (decision.canceled && decision.submitted) {
+          invalidate();
+          return { status: 'pending_verification', requestId: decision.submitted.requestId };
+        }
+        return result;
       } finally {
         confirming = undefined;
         stage = '';

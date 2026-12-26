@@ -16,7 +16,7 @@ export function Comparison({ results, disabled, adopt, close }: {
         <img src={src(item.id)} alt={'候选 ' + (index + 1)}/>
         <p>{item.review === 'unreviewed' ? '未评审' : item.note || '已回看'}</p>
         <button className="eyes-primary" disabled={disabled || item.stale || item.adopted}
-          onClick={() => adopt(item.id)}>{item.adopted ? '已采纳' : item.stale ? '原稿已变更 · 保留候选' : '采纳第 ' + (index + 1) + ' 稿'}</button>
+          onClick={() => adopt(item.id)}>{item.adopted ? '已采纳' : item.stale ? '仅保留查看 · 不可采纳' : '采纳第 ' + (index + 1) + ' 稿'}</button>
       </article>)}</div>
     </section>
   </div>;

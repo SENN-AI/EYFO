@@ -223,6 +223,12 @@ async function verifyRaster(bytes: Buffer, preview: boolean) {
   }
 }
 
+// Generated PNGs are original assets. Keep legitimate C2PA provenance intact.
+export async function verifyCandidatePng(bytes: Buffer) {
+  check(bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a', 'invalid_image');
+  await verifyRaster(bytes, false);
+}
+
 export async function verifyFile(m: Manifest, ref: FileRef, bytes: Buffer) {
   check(bytes.length <= 128 << 20, 'file_too_large');
   check(digest(bytes) === ref.sha256, 'fingerprint_mismatch');

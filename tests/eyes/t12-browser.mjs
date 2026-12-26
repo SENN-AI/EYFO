@@ -83,3 +83,65 @@ export async function verify(page, missing) {
   }
   return report
 }
+
+// Use only the isolated --delayed fixture. Hold the writer and the adoption
+// response until the browser has exercised the corresponding in-flight edit.
+export async function verifyDelayed(page) {
+  assert.match(await page.url(), /^http:\/\/127\.0\.0\.1:\d+\/$/)
+  assert.equal(await page.evaluate(() => window.eyes?.fixture), 't12-chat')
+  assert.equal(await page.evaluate(async () => (await fetch('/fixture-gate')).text()), 'idle')
+  const input = '.eyes-compose input'
+  const wait = selector => page.waitForSelector(selector, { timeout: 5000 })
+  const gate = stage => page.waitForFunction(async stage => (await (await fetch('/fixture-gate')).text()) === stage,
+    stage, { timeout: 5000 })
+  const release = () => page.evaluate(async () => (await fetch('/fixture-gate', { method: 'POST' })).ok)
+  const value = () => page.evaluate(() => document.querySelector('.eyes-compose input').value)
+  const send = async text => { await page.fill(input, text); await page.press(input, 'Enter') }
+  async function confirm() {
+    await send('画一只猫')
+    await wait('.eyes-approval')
+    assert.match(await page.snapshot(), /确认生成/)
+    await page.click('.eyes-approval .eyes-primary')
+    await gate('submitted')
+  }
+  await wait(input)
+  await page.snapshot()
+  await confirm()
+  const edited = '请评价一下这张图'
+  await page.fill(input, edited)
+  await page.waitForFunction(() => document.querySelector('.eyes-chat')?.textContent.includes('请求已提交'),
+    undefined, { timeout: 5000 })
+  await release()
+  await wait('.eyes-review')
+  assert.equal(await value(), edited)
+  assert.match(await page.snapshot(), /迟到图片仅供查看/)
+  await page.click('.eyes-review')
+  await wait('.eyes-dialog article button:disabled')
+  assert.match(await page.snapshot(), /不可采纳/)
+  await page.click('.eyes-dialog [title="关闭对比"]')
+  await send(edited)
+  await wait('.eyes-proposal')
+  assert.match(await page.snapshot(), /当前画布有 0 个节点/)
+  await send('刚采纳')
+  await wait('.eyes-proposal')
+  assert.match(await page.snapshot(), /没有找到对应的已采纳图片/)
+  await send('先别生图')
+  await wait('.eyes-proposal')
+  assert.match(await page.snapshot(), /本条消息不会发起生图/)
+  await confirm()
+  await release()
+  await wait('.eyes-count')
+  await send('把刚生成的放到左边')
+  await wait('.eyes-proposal .eyes-primary')
+  assert.match(await page.snapshot(), /采纳并放到画布左边/)
+  await page.click('.eyes-proposal .eyes-primary')
+  await gate('adopt')
+  const draft = '正在写的下一条消息'
+  await page.fill(input, draft)
+  await release()
+  await wait('.react-flow__node')
+  await wait('.eyes-compose .eyes-primary:enabled')
+  assert.equal(await value(), draft)
+  assert.equal(await page.evaluate(async () => (await (await fetch('/api/local/snapshot')).json()).blocks.length), 1)
+  return { withdrawal: 'retained', discussion: 'local', adopted: 1, draftPreserved: true }
+}

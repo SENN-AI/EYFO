@@ -3,6 +3,7 @@ import { open, realpath, rm } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { within } from '../../../desktop/platform/cli';
 import sharp from 'sharp';
+import { verifyCandidatePng } from '../portable/project-contract';
 import type { Discovered } from './discovery';
 import { AgentStore, digest, type AcpReason, type Capability, type Reason, type Status } from './store';
 
@@ -139,6 +140,7 @@ async function decode(event: ImageEvent, run: Run, needed: Feature[], approval: 
   const { format, pages } = await image.metadata();
   if (!['png', 'jpeg', 'webp'].includes(format) || (requiredFormat && format !== requiredFormat)
     || (pages ?? 1) !== 1) throw new Error('Invalid raster');
+  if (format === 'png') await verifyCandidatePng(bytes);
   const { info, data } = await image.ensureAlpha().raw().toBuffer({ resolveWithObject: true });
   if (!data.length || !info.width || !info.height) throw new Error('Empty image');
   let visible = false;

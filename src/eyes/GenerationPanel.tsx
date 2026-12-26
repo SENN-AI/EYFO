@@ -26,6 +26,8 @@ type Props = {
 const stages: Record<string, string> = { read: '正在理解选区', generate: '正在生成', review: '正在回看成品',
   'verify-image': '正在验证生图', image_verified: '生图验证通过，测试图仅保留供查看',
   unreviewed: '图片已保留 · 未评审', reviewed: '回看完成', verified: '读图验证通过',
+  submitted: '请求已提交，无法撤回，可能已扣费。迟到图片仅供查看，请勿重复提交。',
+  declined: '已撤销，未提交。',
   pending_verification: '结果待核实，请勿重复提交', pre_submit_failed: '提交前校验失败，请检查登录与模型',
   failed: '当前能力不可用，请重新验证', canceled: '已取消' };
 
@@ -92,9 +94,12 @@ export function GenerationPanel(props: Props) {
     setProposal(undefined);
     if (!old) return;
     confirming.current = undefined;
-    void request('decline', { approval: old.approval }).catch(() => setMessage('请重新预览并确认'));
+    void request('decline', { approval: old.approval }).then(result => {
+      if (result.status === 'submitted') setMessage(stages.submitted);
+    }).catch(() => setMessage('撤销状态待核实，请勿重复提交。'));
   }
-  function clear() {
+  function clear(expected: number) {
+    if (expected !== revision.current) return;
     if (props.input.current) props.input.current.value = '';
     setHasText(false);
   }
@@ -111,7 +116,7 @@ export function GenerationPanel(props: Props) {
     const adoptable = new Set<string>(status.adoptable);
     setResults(status.candidates.map((candidate: Result) => candidate.adopted || adoptable.has(candidate.id)
       ? candidate : { ...candidate, stale: true }));
-    if (status.stage) setMessage(stages[status.stage]);
+    if (status.stage && confirming.current) setMessage(stages[status.stage]);
   }
   useEffect(() => { discard(); }, [binding]);
   useEffect(() => {
@@ -180,7 +185,7 @@ export function GenerationPanel(props: Props) {
     discard();
     if (local && !explicitImage) {
       props.note(text);
-      clear();
+      clear(revision.current);
       setMessage('');
       return;
     }
@@ -193,7 +198,7 @@ export function GenerationPanel(props: Props) {
         if (before !== revision.current) return;
         if (reply.kind !== 'image') {
           setProposal(reply);
-          if (reply.kind === 'answer') clear();
+          if (reply.kind === 'answer') clear(before);
           return;
         }
       }
@@ -212,28 +217,31 @@ export function GenerationPanel(props: Props) {
         const result = await request('confirm', { approval: offer.approval });
         if (before !== revision.current) {
           if (result.approval) discard(result);
+          if (result.status === 'pending_verification' || result.status === 'submitted') return setMessage(stages.submitted);
+          if (result.status === 'pre_submit_failed') return setMessage(stages.declined);
           return setMessage('需求或选区已变更，请核对候选和提交状态。');
         }
         if (result.approval) { setMessage(''); setPreview(result); return; }
         if (['verified', 'image_verified'].includes(result.status)) await discover();
         setMessage(result.reason === 'codex_auth_binding_failed' ? '授权文件绑定失败，请检查登录与链接权限。未提交。' :
           [stages[result.status], result.text].filter(Boolean).join(' · '));
-        if (['reviewed', 'unreviewed'].includes(result.status)) { clear(); setOpen(false); }
+        if (['reviewed', 'unreviewed'].includes(result.status)) { clear(before); setOpen(false); }
       } finally { confirming.current = undefined; }
     });
   }
   function accept(item: Extract<Proposal, { label: string }>) {
     close();
+    const before = revision.current;
     if (item.kind === 'work') props.work(item.action);
     else if (item.kind === 'edit') props.edit(item.action, props.version);
     else {
       void act(async () => {
         props.onBoard(await request('adopt', { id: item.id, position: item.position, version: props.version }));
-        clear();
+        clear(before);
       });
       return;
     }
-    clear();
+    clear(before);
   }
   const canRun = !!pair.reader && !!pair.writer && !loading && !busy && !props.saving;
   const waiting = busy || loading || props.saving;
@@ -285,6 +293,10 @@ export function GenerationPanel(props: Props) {
             {preview ? '确认请求' : 'EYFO'} {collapsed ? '▴' : '▾'}
           </button>
           {!busy && <button title="关闭对话" onClick={close}><X size={14}/></button>}
+          {busy && confirming.current && <button onClick={() => {
+            discard();
+            setMessage('正在核对提交状态…');
+          }}>停止后续操作</button>}
         </header>
         {!collapsed && <>
           {utterance && !preview && <div className="eyes-question">{utterance}</div>}
@@ -346,7 +358,7 @@ export function GenerationPanel(props: Props) {
       <button title="本地文字模式" aria-pressed={local} onClick={() => { close(); setLocal(!local); props.input.current?.focus(); }}><Type size={17}/></button>
       <input ref={props.input} defaultValue={props.idea} maxLength={500} placeholder={local ? '输入文字，回车添加到画布…' : '描述想画的图，或让 EYFO 调整画布…'}
         onCompositionStart={() => ime.current.start()} onCompositionEnd={e => ime.current.end(e.timeStamp)}
-        onChange={e => { setHasText(!!e.target.value.trim()); discard(); setMessage(''); setUtterance(''); }}
+        onChange={e => { setHasText(!!e.target.value.trim()); discard(); if (!busy) setMessage(''); setUtterance(''); }}
         onKeyDown={e => {
           if (ime.current.submit(e.nativeEvent)) { e.preventDefault(); void submit(); }
         }}/>

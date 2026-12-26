@@ -33,8 +33,11 @@ export function conversation() {
     const { blocks } = board;
     const results = records.filter(r => r.reader === null || r.inputs.length);
     const locked = blocks.filter(b => b.data.locked || b.data.groupContentLocked || b.data.groupContentsLocked || b.data.groupPositionLocked);
-    const question = /[?？]|怎么|如何|建议|哪些|多少|怎么样|好不好|是否|能否|能不能|可不可以|有没有|为什么|几张|什么|[吗呢][。！!]?$|讨论|点评|分析一下|觉得|看看构图|^(?:what|how|why|can you)\b/i;
-    if (question.test(text) || /^(?:你好|谢谢|帮助|当前状态|查看(?:候选|锁))/.test(text)) {
+    if (/(?:别|不要|不用|无需|不必|不想|不再|不|停止|取消)\s*(?:再|帮我|继续|去|给我)*\s*(?:生图|生成|出图|绘制|画)|^(?:don['’]t|do not|stop)\s+(?:draw|generat)/i.test(text)) {
+      return answer('本条消息不会发起生图。可以继续讨论画布或选中要调整的对象。');
+    }
+    const question = /[?？]|怎么|如何|建议|哪些|多少|怎么样|好不好|是否|能否|能不能|可不可以|有没有|为什么|几张|什么|[吗呢][。！!]?$|讨论|点评|评价|评估|分析一下|觉得|看看|看一下|^(?:what|how|why|can you)\b/i;
+    if (question.test(text) || /^(?:你好|谢谢|帮助|当前状态|查看(?:候选|锁)|(?:请|请帮我|帮我)?分析)/.test(text)) {
       if (selected.length === 1) remember(selected[0]);
       const state = `当前画布有 ${blocks.length} 个节点，选中 ${selected.length} 个，${locked.length} 个锁定，${results.length} 张候选。`;
       const hint = !blocks.length ? results.length ? '点开候选查看选稿，采纳后可调整位置。' : '可以描述想画的主体、色调和风格。'
@@ -53,6 +56,13 @@ export function conversation() {
     }
     const edit = /^(?:请帮我|请|帮我)?(?:把|将)?(.*?(?:标题|文字|文本|这段|那段|选中的|它))\s*(?:改成|改为|换成|替换为)\s*(.+)$/.exec(text);
     const move = /(?:放到|放在|移到|移动到|往|向|居)(?:画布的?)?([左右中])(?:侧|边|间)?(?:移动?|挪)?(?:一点|一些)?[。！!]*$/.exec(command);
+    const adopted = /刚[才刚]?采纳/.test(edit?.[1] ?? command);
+    const latest = adopted ? results.find(r => r.adopted) : results[0];
+    const pinned = (board.board as { selectedCandidateSha256?: string }).selectedCandidateSha256;
+    if (adopted && (!latest || !pinned)) {
+      return answer('没有找到对应的已采纳图片，请先采纳候选或选中要移动的对象。');
+    }
+    if (adopted && !move) return answer('请指定已采纳图片的位置。若要改字，请选中可编辑文字。');
     if (!move && !edit) {
       if (/^(?:请|帮我)?(?:把|将|打开|新建|导出|检查|删除|清空|撤销|采纳|锁定|解锁|移动|修改|调整|执行|运行|保存|关闭|不要|取消)|^(?:刚才|刚生成|选中|标题|那个|这张|它)/.test(command)) {
         return answer('请指定对象和操作，例如「把选中的移到左边」或「把标题改成春日」。');
@@ -69,16 +79,15 @@ export function conversation() {
         : { x: x + sign * (width / 2 + 32), y });
     }
     if (locked.length || board.layers[0].locked) return answer('画布或图层已锁定，请先在图层面板核对锁定状态。');
-    const generated = !edit && /刚才那张|刚生成|刚才生成|最新候选|刚采纳/.test(command);
+    const generated = adopted || (!edit && /刚才那张|刚生成|刚才生成|最新候选/.test(command));
+    if (generated && latest?.adopted && !pinned) return answer('无法核对已采纳图片，请选中要移动的对象。');
     if (generated && !results.length && /生成|候选|采纳/.test(command)) return answer('当前画布没有对应的生成结果。');
-    const latest = /刚采纳/.test(command) ? results.find(r => r.adopted) : results[0];
     if (generated && latest && !latest.adopted) {
       if (latest.stale || !eligible.has(latest.id)) return answer('最近的候选只能保留查看，当前版本无法采纳。');
       const scale = 224 / Math.max(latest.width, latest.height);
       return { kind: 'adopt', id: latest.id, position: position(latest.width * scale, latest.height * scale),
         label: '采纳并' + destination, message: '最新候选尚未采纳。确认后将作为新图片加入画布。' };
     }
-    const pinned = (board.board as { selectedCandidateSha256?: string }).selectedCandidateSha256;
     let pool = blocks.filter(b => edit ? b.type === 'text' : b.type !== 'group');
     if (generated && latest?.adopted && pinned) {
       pool = pool.filter(b => b.data.assetId === 'img_' + pinned.slice(0, 32) && b.data.title === '已采纳 · AI 生成');

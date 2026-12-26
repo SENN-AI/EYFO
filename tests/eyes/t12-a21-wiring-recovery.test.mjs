@@ -1,3 +1,4 @@
+import { crc32, deflateSync } from 'node:zlib'
 import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
@@ -2148,4 +2149,158 @@ test('Direct | a second project instance appending a revision revokes the previe
   await other.apply(fields.version, note, () => true)
   await denied(f.raw(generation, { operation: 'confirm', approval: offer.approval }), 'stale_version')
   assert.deepEqual(f.calls, [])
+})
+
+for (const mode of ['direct', 'reference', 'timeout', 'after-timeout']) {
+  test('Withdrawal | ' + mode + ' after submission is acknowledged and late output stays retained', { timeout: 15000 }, async t => {
+    const f = await fixture(t)
+    if (mode.endsWith('timeout')) f.billingTimeoutMs = 400
+    const offer = mode === 'reference' ? await f.prepare() : await f.command('preview', await directPlan(f))
+    const gate = Promise.withResolvers()
+    const entered = Promise.withResolvers()
+    const ledger = new BillingLedger(f.root, [f.workspace])
+    f.wait = gate.promise
+    f.enter = entered.resolve
+    const running = f.confirm(offer)
+    try {
+      await entered.promise
+      const decline = () => f.command('decline', { approval: offer.approval })
+      if (mode === 'after-timeout') assert.equal((await running).status, 'pending_verification')
+      const response = await decline()
+      assert.deepEqual(response, { status: 'submitted', requestId: offer.requestId })
+      assert.deepEqual(await decline(), response)
+      assert.equal(ledger.inspect(offer.requestId).status, 'canceled')
+      if (mode === 'timeout') assert.equal((await running).status, 'pending_verification')
+    } finally { gate.resolve() }
+    assert.match((await running).status, /^(submitted|pending_verification)$/)
+    let status
+    for (let i = 0; i < 150; i++) {
+      status = await f.command('status')
+      if (status.candidates.length) break
+      await new Promise(resolve => setTimeout(resolve, 15))
+    }
+    assert.equal(status.candidates.length, 1)
+    assert.deepEqual(status.adoptable, [])
+    const [result] = await f.command('results')
+    assert.equal(result.status, 'retained')
+    assert.equal(result.slot, status.candidates[0].id)
+    assert.equal(ledger.inspect(offer.requestId).results[0].sha256, digest(output))
+    await denied(f.raw(generation, { operation: 'adopt', id: result.slot, version: await f.version() }), 'stale_version')
+    await denied(f.raw(generation, { operation: 'confirm', approval: offer.approval }), 'approval_required')
+    await f.restart(true)
+    assert.deepEqual((await f.command('status')).adoptable, [])
+    assert.deepEqual(f.calls, mode === 'reference' ? ['analyze', 'create'] : ['create'])
+  })
+}
+
+function decoratedPng(type, data) {
+  const u32 = n => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b }
+  const box = (name, bytes) => Buffer.concat([u32(8 + bytes.length), Buffer.from(name), bytes])
+  if (type === 'caBX') data = box('jumb', Buffer.concat([
+    box('jumd', Buffer.concat([Buffer.from('6332706100110010800000aa00389b71', 'hex'), Buffer.from('\x03c2pa\0')])),
+    box('json', data),
+  ]))
+  const chunk = Buffer.concat([Buffer.from(type), data])
+  return Buffer.concat([output.subarray(0, 33), u32(data.length), chunk, u32(crc32(chunk)), output.subarray(33)])
+}
+
+test('Privacy | private PNG chunks never verify the writer, publish a candidate or enter the gallery', async t => {
+  const f = await fixture(t)
+  f.persist = true
+  const privateData = Buffer.from('/Users/example/private')
+  const chunks = [
+    ['tEXt', Buffer.from('Comment\0ordinary')],
+    ['zTXt', Buffer.concat([Buffer.from('Comment\0\0'), deflateSync(privateData)])],
+    ['iTXt', Buffer.concat([Buffer.from('Comment\0\0\0\0\0'), privateData])],
+    ['eXIf', Buffer.from('49492a0008000000000000000000', 'hex')],
+    ['caBX', privateData],
+  ]
+  for (const [type, data] of chunks) {
+    f.output = decoratedPng(type, data)
+    assert.deepEqual(await sharp(f.output).raw().toBuffer(), await sharp(output).raw().toBuffer())
+    const offer = await f.command('preview', await directPlan(f))
+    assert.equal((await f.confirm(offer)).status, 'pending_verification', type)
+    assert.notEqual(f.raster(), 'verified')
+    assert.deepEqual((await f.command('status')).candidates, [])
+    assert.deepEqual(await f.command('results'), [])
+    assert.ok(!(await readdir(f.boardRoot)).some(n => n.startsWith('candidate-')))
+  }
+  assert.deepEqual(f.calls, chunks.map(() => 'verify'))
+})
+
+test('Privacy | C2PA envelope survives generation, gallery and adoption byte for byte', async t => {
+  const f = await fixture(t)
+  f.persist = true
+  f.output = decoratedPng('caBX', Buffer.from('{}'))
+  assert.equal((await f.confirm(await f.command('preview', await directPlan(f)))).status, 'unreviewed')
+  assert.equal(f.raster(), 'verified')
+  const { adoptable: [id] } = await f.command('status')
+  const project = await openProject(f.workspace)
+  assert.deepEqual(await gallery(f.workspace, project).image(id), f.output)
+  const adopted = await f.command('adopt', { version: await f.version(), id })
+  assert.equal(adopted.board.selectedCandidateSha256, digest(f.output))
+  assert.deepEqual(await (await openProject(f.workspace)).readAsset(adopted.blocks.at(-1).data.assetId, false), f.output)
+  assert.deepEqual(f.calls, ['verify'])
+})
+
+test('Privacy | direct preview and decline never publish confirmed intent, execution or binding', async t => {
+  const f = await fixture(t)
+  const folder = join(f.root, 'eyes-agents')
+  const records = async () => (await readdir(folder)).filter(n => /^(intent|execution|binding)-/.test(n))
+  const fields = await directPlan(f, '用户尚未确认的私有原文')
+  const offer = await f.command('preview', fields)
+  assert.deepEqual(await records(), [])
+  await f.command('decline', { approval: offer.approval })
+  assert.deepEqual(await records(), [])
+  const next = await f.command('preview', { ...fields, text: '用户已确认的海报' })
+  await f.confirm(next)
+  const intent = JSON.parse(await readFile(join(folder, 'intent-' + next.intent + '.json')))
+  assert.equal(intent.confirmed, true)
+  assert.equal(intent.task, next.prompt)
+  assert.equal((await records()).length, 3)
+  assert.deepEqual(f.calls, ['create'])
+})
+
+test('Routing | locked sheets reject direct preview before discovery and billing', async t => {
+  const f = await fixture(t)
+  await f.edit({ kind: 'contentLock', locked: true })
+  const refusal = await denied(f.raw(generation, { operation: 'preview', ...await directPlan(f) }), 'locked')
+  assert.match(refusal.error, /解锁/)
+  assert.equal(f.writer, undefined)
+  assert.deepEqual(f.calls, [])
+})
+
+test('Routing | evaluation, negation and absent adoption never propose drawing or an unrelated move', async t => {
+  const f = await fixture(t)
+  for (const text of ['请评价一下这张图', '帮我看看', '分析一下', '帮我分析这张图', '先别生图', '不要画', '暂时不生成图片', '请先别画一只猫']) {
+    assert.equal((await chat(f, text)).kind, 'answer', text)
+  }
+  await f.confirm(await f.command('preview', await directPlan(f)))
+  for (const text of ['刚采纳', '刚刚采纳的图', '把刚采纳的放在左边', '把刚刚采纳的那张往右移一点', '把刚才采纳的移到中间']) {
+    const reply = await chat(f, text, { selected: [f.id] })
+    assert.equal(reply.kind, 'answer', text)
+    assert.match(reply.message, /采纳/)
+  }
+  assert.deepEqual(f.calls, ['create'])
+})
+
+test('Privacy | gallery rejects a private PNG at publish, interrupted recovery and adoption', async t => {
+  const f = await fixture(t)
+  await f.confirm(await f.command('preview', await directPlan(f)))
+  const [candidate] = (await f.command('status')).candidates
+  const original = JSON.parse(await readFile(join(f.boardRoot, 'candidate-' + candidate.id + '.json')))
+  const bytes = decoratedPng('tEXt', Buffer.from('Comment\0/Users/example/private'))
+  const hash = digest(bytes)
+  const entry = { ...original, id: randomUUID(), hash, reviewInput: hash }
+  const store = gallery(f.workspace, await openProject(f.workspace))
+  await assert.rejects(store.register(entry, bytes), { code: 'private_metadata' })
+  const prefix = join(f.boardRoot, 'candidate-' + entry.id)
+  await writeFile(prefix + '.png', bytes)
+  await writeFile(prefix + '.pending', JSON.stringify({ entry, sha256: digest(JSON.stringify(entry)) }))
+  assert.deepEqual((await store.list()).map(c => c.id), [candidate.id])
+  await assert.rejects(readFile(prefix + '.json'), { code: 'ENOENT' })
+  await writeFile(prefix + '.json', JSON.stringify(entry))
+  await assert.rejects(store.image(entry.id), { code: 'private_metadata' })
+  await assert.rejects(store.adopt(entry.id, await f.version(), () => true, hash), { code: 'private_metadata' })
+  assert.equal((await f.snapshot()).board.selectedCandidateId, undefined)
 })

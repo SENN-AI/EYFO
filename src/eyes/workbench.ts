@@ -50,7 +50,7 @@ export async function post(route: string, payload: object) {
     const code = (await response.json().catch(() => null))?.code;
     if (code === 'unsupported') throw new Error('selection' in payload && Array.isArray(payload.selection) && !payload.selection.length
       ? noWriter : '请在「理解 × 执行」检查工具登录和能力验证。');
-    if (code === 'locked') throw new Error('目标已锁定，请核对图层。');
+    if (code === 'locked') throw new Error('画布或图层已锁定，请先解锁再试。');
     if (code === 'approval_required' || code === 'stale_version') throw new Error('授权或版本已变化，请重新预览。');
   }
   if (!response.ok && route === 'works' && response.status === 403) {
