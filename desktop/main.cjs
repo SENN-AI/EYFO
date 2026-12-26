@@ -1,4 +1,2 @@
-// T01 deliberately starts no renderer, service or external tool.
-const { app } = require('electron')
-
-app.whenReady().then(() => app.quit())
+// The manifest retains this bootstrap for both npm and Forge.
+require('../dist-electron/main.cjs')

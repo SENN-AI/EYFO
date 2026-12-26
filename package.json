@@ -162,6 +162,10 @@
     "agent-goal-plan-v0:test": "RETAKE_WORKSPACE_DIR=.retake-test-agent-goal-plan-v0 tsx server/agent-goal-plan-runtime-v0-test.ts",
     "agent-skill-recommendation:ui-fixture": "RETAKE_WORKSPACE_DIR=.retake-test-agent-skill-recommendation-ui tsx server/agent-skill-recommendation-ui-fixture.ts",
     "typecheck": "tsc --noEmit",
+    "desktop:build": "npm run build && tsc -p desktop && node scripts/build-desktop.mjs",
+    "predesktop:package:mac": "npm run desktop:build",
+    "predesktop:package:win": "npm run desktop:build",
+    "eyes:t02:test": "node --test tests/eyes/t02-service-boundary.test.mjs",
     "desktop:package:mac": "electron-forge package --platform=darwin --arch=arm64",
     "desktop:package:win": "electron-forge package --platform=win32 --arch=x64"
   },

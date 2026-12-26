@@ -46,6 +46,16 @@
     },
     "removed": []
   },
+  "desktopChangesT02": {
+    "base": "9463a9dd369c5f026ad9963a84349a0a24dea8f0",
+    "modified": {
+      "server/vite-local-api.ts": "将本地读接口、执行事件和响应编码抽出共享，保留开发和预览入口",
+      "server/local-store/context.ts": "桌面宿主显式提供绝对工作目录",
+      "package.json": "只追加桌面构建、打包前置和成品验收脚本",
+      "NOTICE": "补记 Retake Package Toolchain 声明及桌面改动"
+    },
+    "desktop": ["desktop/", "server/eyes/", "scripts/build-desktop.mjs", "forge.config.cjs", "tests/eyes/", "docs/t02-a02-a03-mac.md"]
+  },
   "toolchain": {
     "node": "24.18.0",
     "nodeVersionFile": ".nvmrc",

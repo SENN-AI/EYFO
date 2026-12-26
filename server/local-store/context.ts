@@ -4,8 +4,11 @@ import path from 'node:path';
 import { defaultSnapshot } from '../../src/core/sampleBoard';
 import type { BoardSnapshot } from '../../src/core/types';
 
-export const workspaceRoot = process.cwd();
-const retakeWorkspaceDir = process.env.RETAKE_WORKSPACE_DIR ?? '.retake';
+// Desktop passes an absolute, host-owned workspace before loading any stores.
+const desktopRoot = process.versions.electron ? process.env.EYES_WORKSPACE_ROOT : undefined;
+if (desktopRoot !== undefined && !path.isAbsolute(desktopRoot)) throw new Error('Invalid desktop root.');
+export const workspaceRoot = desktopRoot ?? process.cwd();
+const retakeWorkspaceDir = desktopRoot ?? process.env.RETAKE_WORKSPACE_DIR ?? '.retake';
 export const retakeRoot = path.isAbsolute(retakeWorkspaceDir)
   ? retakeWorkspaceDir
   : path.join(workspaceRoot, retakeWorkspaceDir);
