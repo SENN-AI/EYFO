@@ -85,6 +85,16 @@
     },
     "scope": "依赖摘要，逐包来源与许可证见锁文件及各包 LICENSE。上游 assets/readme 与 public/brand 用于原插件测试和界面，未新增字体或私人素材。分发前另核品牌、素材和运行时第三方声明。"
   },
+  "bundledFontT10": {
+    "family": "Noto Sans SC EYES",
+    "license": "OFL-1.1",
+    "licenseFile": "assets/fonts/LICENSE.txt",
+    "source": "https://github.com/google/fonts/blob/a85815a42757630ce188fdad368c2dfc444d4773/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf",
+    "sourceSha256": "a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da",
+    "changes": "fontTools 4.69.1, printable GB2312 and additional punctuation and symbols, static 400, renamed family",
+    "file": "assets/fonts/NotoSansSC-EYES.ttf",
+    "sha256": "8516a75a9d33624b3307b8a3f633ce4e3fc8a578e90a59040759cbe703e8cda1"
+  },
   "privacy": {
     "personalAccountsIncluded": false,
     "credentialsIncluded": false,

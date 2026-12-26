@@ -149,16 +149,38 @@ export function loadManifest(bytes: Buffer) {
   return { offline: true, readOnly: false, manifest: validate(rest), stripped } as const;
 }
 
+const c2paUuid = Buffer.from('6332706100110010800000aa00389b71', 'hex');
+
+// Standard C2PA Content Credentials (PNG caBX chunk, JUMBF superbox).
+// Accept at most one bounded C2PA manifest store box on non-preview raster
+// assets while continuing to reject forged/arbitrary chunks and private data.
+function checkC2paBox(data: Buffer) {
+  check(data.length >= 40 && data.length <= 256 * 1024, 'private_metadata');
+  const boxLength = data.readUInt32BE(0);
+  check((boxLength === data.length || boxLength === 0) && data.toString('latin1', 4, 8) === 'jumb', 'private_metadata');
+  const descLength = data.readUInt32BE(8);
+  check(descLength >= 25 && 8 + descLength <= data.length && data.toString('latin1', 12, 16) === 'jumd', 'private_metadata');
+  check(data.subarray(16, 32).equals(c2paUuid), 'private_metadata');
+}
+
 // Raster assets stay byte-identical. Reject private metadata, extra payloads
 // after the image and unsupported containers instead of silently rewriting them.
-function checkEnvelope(bytes: Buffer, format: string) {
+function checkEnvelope(bytes: Buffer, format: string, preview: boolean) {
   if (format === 'png') {
     let offset = 8;
+    let c2paChunks = 0;
     const allowed = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'sRGB', 'gAMA', 'pHYs', 'cHRM', 'bKGD', 'sBIT']);
     while (offset + 12 <= bytes.length) {
+      const length = bytes.readUInt32BE(offset);
       const type = bytes.toString('latin1', offset + 4, offset + 8);
-      check(allowed.has(type), 'private_metadata');
-      offset += 12 + bytes.readUInt32BE(offset);
+      check(offset + 12 + length <= bytes.length, 'invalid_image');
+      if (type === 'caBX') {
+        check(!preview && ++c2paChunks === 1, 'private_metadata');
+        checkC2paBox(bytes.subarray(offset + 8, offset + 8 + length));
+      } else {
+        check(allowed.has(type), 'private_metadata');
+      }
+      offset += 12 + length;
       if (type === 'IEND') {
         check(offset === bytes.length, 'unexpected_payload');
         return;
@@ -191,7 +213,7 @@ async function verifyRaster(bytes: Buffer, preview: boolean) {
     const meta = await image.metadata();
     check((preview ? meta.format === 'png' : ['png', 'jpeg', 'webp'].includes(meta.format ?? '')) &&
       (meta.pages ?? 1) === 1, 'invalid_image');
-    checkEnvelope(bytes, meta.format!);
+    checkEnvelope(bytes, meta.format!, preview);
     check(!meta.exif && !meta.xmp && !meta.iptc && !meta.comments?.length, 'private_metadata');
     check(!/\/Users\/|[a-z]:\\\w+\\|Bearer [a-z0-9_-]{5,}|(?:api_key|access_token|password|authorization)\s*[:=]/i.test(bytes.toString('latin1')), 'private_data');
     await image.resize(1, 1).raw().toBuffer();

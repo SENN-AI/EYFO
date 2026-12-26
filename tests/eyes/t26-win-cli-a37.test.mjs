@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
 import { copyFile, link, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { createCliPlatform } from '../../desktop/platform/index.ts'
 import { buildSupervisor } from '../../desktop/platform/win32-build.ts'
+import { supervisorSource } from '../../desktop/platform/win32-source.ts'
 import { windowsCliResolver, versionOf } from '../../desktop/platform/cli.ts'
 import { literal, remove, workspace } from './t26-fixtures.mjs'
 
@@ -259,4 +260,39 @@ test('A37 compiler directory isolates inherit-only Everyone write grants', async
   assert.ok(dir)
   assert.equal(Buffer.from(bytes, 'base64').toString('ascii', 0, 2), 'MZ')
   await assert.rejects(readFile(dir), { code: 'ENOENT' })
+})
+
+test('A37 file-only Everyone inheritance never reaches the actual pinned compiler artifacts', async t => {
+  const { root } = await workspace(t)
+  const system = join(process.env.SystemRoot, 'System32')
+  const icacls = join(system, 'icacls.exe')
+  execFileSync(icacls, [root, '/grant', '*S-1-1-0:(OI)(IO)(M)'], { shell: false })
+  const canary = join(root, 'file-only.txt')
+  await writeFile(canary, 'canary')
+  assert.match(execFileSync(icacls, [canary, '/findsid', '*S-1-1-0'], { encoding: 'utf8' }), /file-only\.txt/i)
+
+  // Hold the Node acknowledgment while the guard completes compilation. Inspect
+  // both files before the guard releases them and removes the private directory.
+  let check
+  let directory
+  const bytes = await buildSupervisor(new AbortController().signal, root, (_pid, dir, compiler) => {
+    directory = dir
+    check = spawnSync(join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'), [
+      '-NoProfile', '-NonInteractive', '-Command', `
+        $ErrorActionPreference = 'Stop'
+        $child = Get-Process -Id $env:COMPILER_PID -ErrorAction SilentlyContinue
+        if ($child -and -not $child.WaitForExit(8000)) { exit 2 }
+        foreach ($file in 'host.cs','host.dll') {
+          $acl = [IO.File]::GetAccessControl([IO.Path]::Combine($env:BUILD_DIR, $file))
+          $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+          if (!$rules.Count) { exit 3 }
+          foreach ($rule in $rules) { if ($rule.IdentityReference.Value -eq 'S-1-1-0') { exit 4 } }
+          [Console]::WriteLine((Get-FileHash -LiteralPath (Join-Path $env:BUILD_DIR $file)).Hash)
+        }`,
+    ], { env: { ...process.env, BUILD_DIR: dir, COMPILER_PID: String(compiler) }, encoding: 'utf8', timeout: 12000 })
+  })
+  assert.equal(check?.status, 0)
+  const digest = data => createHash('sha256').update(data).digest('hex').toUpperCase()
+  assert.deepEqual(check.stdout.trim().split(/\r?\n/), [digest(supervisorSource()), digest(Buffer.from(bytes, 'base64'))])
+  await assert.rejects(readFile(directory), { code: 'ENOENT' })
 })

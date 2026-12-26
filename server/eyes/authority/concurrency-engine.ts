@@ -32,6 +32,7 @@ export class ConcurrencyEngine {
   #runs = new Map<string, Run>();
   #candidates = new Map<string, Candidate>();
 
+  #reserved = new Set<string>();
   readonly #ledger: BillingLedger;
 
   constructor(ledger: BillingLedger) { this.#ledger = ledger; }
@@ -87,10 +88,20 @@ export class ConcurrencyEngine {
   cancel(requestId: string) {
     const run = this.#runs.get(requestId);
     if (!run) throw new AuthorityError('unknown_target', '未找到请求');
+    if (this.#reserved.has(requestId)) throw new AuthorityError('request_conflict', '采纳正在发布');
     run.canceled = true;
     for (const c of this.#candidates.values()) {
-      if (c.requestId === requestId && c.status === 'awaiting_adoption') c.status = 'retained';
+      if (c.requestId === requestId && c.status === 'awaiting_adoption') this.#finish(c, 'retained');
     }
+  }
+
+  // Retire only admitted slots. A forged or premature callback cannot evict
+  // proof for an unseen sibling, including an image still being decoded.
+  #finish(c: Candidate, status: 'adopted' | 'retained') {
+    c.status = status;
+    if (!this.#candidates.has(c.candidateId)) return;
+    const run = this.#runs.get(c.requestId)!;
+    this.#ledger.retireSlot(c.requestId, run.fingerprint, c.slot);
   }
 
   #matches(run: Run) {
@@ -102,7 +113,7 @@ export class ConcurrencyEngine {
   #invalidate(n: Node) {
     for (const c of this.#candidates.values()) {
       if (c.status === 'awaiting_adoption' && key(c) === key(n) && !this.#matches(this.#runs.get(c.requestId)!)) {
-        c.status = 'retained';
+        this.#finish(c, 'retained');
       }
     }
   }
@@ -113,22 +124,24 @@ export class ConcurrencyEngine {
     const run = this.#runs.get(c.requestId)!;
     try {
       const receipt = BillingLedger.verifyCandidate(this.#ledger, c.requestId, run.fingerprint, c.slot, c.sha256);
-      if (receipt.canceled || !this.#matches(run)) c.status = 'retained';
+      if (receipt.canceled || !this.#matches(run)) this.#finish(c, 'retained');
     } catch (error) {
-      c.status = 'retained';
+      this.#finish(c, 'retained');
       throw error;
     }
   }
 
   candidates() {
+    let failure: unknown;
     for (const c of this.#candidates.values()) {
-      if (c.status !== 'awaiting_adoption') continue;
+      if (c.status !== 'awaiting_adoption' || this.#reserved.has(c.requestId)) continue;
       try { this.#verify(c); }
       catch (error) {
         // Preserve the inspection list when an asset has entered quarantine.
-        if (!(error instanceof AuthorityError) || error.code !== 'paused') throw error;
+        if (!(error instanceof AuthorityError) || error.code !== 'paused') failure ??= error;
       }
     }
+    if (failure) throw failure;
     return structuredClone([...this.#candidates.values()]);
   }
 
@@ -143,14 +156,50 @@ export class ConcurrencyEngine {
       const candidateId = fingerprint([requestId, slot, sha256]);
       const existing = this.#candidates.get(candidateId);
       if (existing) {
-        if (existing.status === 'awaiting_adoption') this.#verify(existing);
+        if (existing.status === 'awaiting_adoption' && !this.#reserved.has(requestId)) this.#verify(existing);
         return structuredClone(existing);
       }
       const record: Candidate = { ...t, candidateId, requestId, slot, sha256, group,
         location: this.#nodes.has(key(t)) ? 'candidate' : 'unarchived', status: 'awaiting_adoption' };
       this.#verify(record);
       this.#candidates.set(candidateId, record);
+      if (record.status === 'retained') this.#finish(record, 'retained');
       return structuredClone(record);
+    };
+  }
+
+  // The project writer calls valid() at the last pre-link boundary. Once
+  // published, finalization must not depend on a second fallible ledger read.
+  reserveAdoption(who: Principal, candidateId: string) {
+    const c = this.#candidates.get(candidateId);
+    if (!c || key(c) !== key(who)) throw new AuthorityError('wrong_scope', '候选与目标不符');
+    const n = this.#node(c);
+    const expected = version(n, [c.group]);
+    const { projectId, boardId, nodeId } = c;
+    guardCommand(who, { projectId, boardId, nodeId, kind: 'adopt', expected, group: c.group, candidateId },
+      { ...n, version: expected, locked: n.inheritedLock || n.locks[c.group] });
+    if (this.#reserved.has(c.requestId)) throw new AuthorityError('request_conflict', '采纳正在发布');
+    const valid = () => {
+      if (c.status !== 'awaiting_adoption' || version(n, [c.group]) !== expected) return false;
+      this.#verify(c);
+      return c.status === 'awaiting_adoption';
+    };
+    if (!valid()) throw new AuthorityError('stale_version', '已保留候选');
+    this.#reserved.add(c.requestId);
+    let open = true;
+    return {
+      valid: () => open && valid(),
+      finish: (published: boolean) => {
+        if (!open) return;
+        open = false;
+        this.#reserved.delete(c.requestId);
+        if (published) {
+          n[c.group] = c.sha256;
+          n.revisions[c.group]++;
+          this.#finish(c, 'adopted');
+          this.#invalidate(n);
+        }
+      },
     };
   }
 
@@ -179,7 +228,7 @@ export class ConcurrencyEngine {
         for (const c of this.#candidates.values()) {
           if (key(c) === key(n)) {
             c.location = 'unarchived';
-            if (c.status !== 'adopted') c.status = 'retained';
+            if (c.status !== 'adopted') this.#finish(c, 'retained');
           }
         }
         break;
@@ -192,13 +241,14 @@ export class ConcurrencyEngine {
         if (!c || key(c) !== key(n) || c.group !== action.group) {
           throw new AuthorityError('wrong_scope', '候选与目标不符');
         }
+        if (this.#reserved.has(c.requestId)) throw new AuthorityError('request_conflict', '采纳正在发布');
         if (c.status === 'awaiting_adoption') this.#verify(c);
         if (c.status !== 'awaiting_adoption') {
           throw new AuthorityError('stale_version', '无法采纳，已保留候选供比较');
         }
         n[action.group] = c.sha256;
         n.revisions[action.group]++;
-        c.status = 'adopted';
+        this.#finish(c, 'adopted');
         break;
       }
     }
