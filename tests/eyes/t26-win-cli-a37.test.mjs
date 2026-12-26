@@ -1,0 +1,185 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { copyFile, link, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import test from 'node:test'
+import { versionOf } from '../../desktop/platform/cli.ts'
+import { literal, remove, workspace } from './t26-fixtures.mjs'
+
+const shim = String.raw`@ECHO off
+GOTO start
+:find_dp0
+SET dp0=%~dp0
+EXIT /b
+:start
+SETLOCAL
+CALL :find_dp0
+
+IF EXIST "%dp0%\node.exe" (
+  SET "_prog=%dp0%\node.exe"
+) ELSE (
+  SET "_prog=node"
+  SET PATHEXT=%PATHEXT:;.JS;=;%
+)
+
+endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_modules\@openai\codex\bin\codex.js" %*
+`.replaceAll('\n', '\r\n')
+
+async function direct(root) {
+  const src = join(root, 'fixture.cs')
+  const exe = join(root, 'codex.exe')
+  await writeFile(src, `
+using System;
+using System.IO;
+using System.Text;
+using System.Reflection;
+class Fixture {
+  public static void Main(string[] args) {
+    string file = Assembly.GetExecutingAssembly().Location;
+    File.AppendAllText(file + ".seen", file + Environment.NewLine);
+    if (args.Length == 1 && args[0] == "--version") { Console.WriteLine("codex-cli 1.2.3"); return; }
+    foreach (var arg in args) Console.WriteLine(Convert.ToBase64String(Encoding.UTF8.GetBytes(arg)));
+    Console.OpenStandardInput().CopyTo(Console.OpenStandardOutput());
+  }
+}`)
+  execFileSync(join(process.env.SystemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+    ['/nologo', '/out:' + exe, src], { shell: false, cwd: root })
+  return exe
+}
+
+async function wrapper(root) {
+  const cmd = join(root, 'codex.cmd')
+  const node = join(root, 'node.exe')
+  const script = join(root, 'node_modules', '@openai', 'codex', 'bin', 'codex.js')
+  await mkdir(dirname(script), { recursive: true })
+  await writeFile(cmd, shim)
+  await writeFile(script, `
+const fs = require('node:fs')
+fs.appendFileSync(__filename + '.seen', process.execPath + '|' + __filename + '\\n')
+if (process.argv[2] === '--version') console.log('1.2.3')
+else {
+  for (const arg of process.argv.slice(2)) console.log(Buffer.from(arg).toString('base64'))
+  process.stdin.pipe(process.stdout)
+}`)
+  return { cmd, node, script }
+}
+
+async function exercise(w, entry, executable, script) {
+  assert.equal(entry.executable.toLowerCase(), executable.toLowerCase())
+  assert.equal(await versionOf(entry, w.owner), '1.2.3')
+  const argv = [literal, '', 'a\\\"b', 'last \\', '&', '|', '^', '%OS%', '>', '!']
+  const task = entry.start(w.owner, randomUUID(), { cwd: w.root, argv, timeoutMs: 10000 })
+  task.stdin.end(Buffer.from(literal))
+  const chunks = []
+  for await (const chunk of task.stdout) chunks.push(chunk)
+  assert.equal(await task.done, 'completed')
+  const lines = Buffer.concat(chunks).toString().split(/\r?\n/)
+  assert.deepEqual(Buffer.from(lines.pop()), Buffer.from(literal))
+  assert.deepEqual(lines.map(line => Buffer.from(line, 'base64')), argv.map(s => Buffer.from(s)))
+  const seen = (await readFile((script ?? executable) + '.seen', 'utf8')).trim().split(/\r?\n/)
+  assert.deepEqual(seen.map(s => s.toLowerCase()), Array(2).fill([executable, script].filter(Boolean).join('|').toLowerCase()))
+}
+
+test('A37 auto-discovery prefers exe, rejects collisions and unknown cmd/bat, manual exe, replacement', async t => {
+  const w = await workspace(t)
+  const programs = join(process.env.LOCALAPPDATA, 'Programs')
+  await mkdir(programs, { recursive: true })
+  const dir = join(programs, 'codex')
+  await mkdir(dir) // Exclusive. Never modify an existing installation.
+  t.after(() => remove(dir))
+  const cmd = join(dir, 'codex.cmd')
+  const bat = join(dir, 'codex.bat')
+  await writeFile(cmd, '@echo unknown')
+  assert.throws(() => w.resolve(), /unknown_wrapper.*\.exe/)
+  await rename(cmd, bat)
+  assert.throws(() => w.resolve(), /unknown_wrapper/)
+  const manual = await direct(w.root)
+  await exercise(w, w.resolve(manual), manual)
+  const exe = join(dir, 'codex.exe')
+  await copyFile(manual, exe)
+  const entry = w.resolve()
+  await exercise(w, entry, exe)
+  await mkdir(join(dir, 'bin'))
+  await copyFile(exe, join(dir, 'bin', 'codex.exe'))
+  assert.throws(() => w.resolve(), /ambiguous/)
+  await rename(exe, exe + '.old')
+  await copyFile(manual, exe)
+  assert.throws(() => entry.assertCurrent(), /changed/)
+  await assert.rejects(versionOf(entry, w.owner), /probe failed/i)
+  assert.equal((await readFile(exe + '.seen', 'utf8')).trim().split(/\r?\n/).length, 2)
+})
+
+test('A37 exact npm shim, missing runtime, byte-exact argv/stdin, script and shim revalidation', async t => {
+  const w = await workspace(t)
+  const { cmd, node, script } = await wrapper(w.root)
+  assert.throws(() => w.resolve(cmd), /missing_runtime/)
+  await copyFile(process.execPath, node)
+  const entry = w.resolve(cmd)
+  await exercise(w, entry, node, script)
+  await writeFile(script, "console.log('1.2.3')")
+  await assert.rejects(versionOf(entry, w.owner))
+  await writeFile(cmd, shim + 'echo injected')
+  assert.throws(() => w.resolve(cmd), /unknown_wrapper/)
+})
+
+test('A37 project entries, PATH, aliases, hardlinks, writable file and directory denied', async t => {
+  const w = await workspace(t)
+  const fake = await direct(w.project)
+  for (const ext of ['exe', 'cmd', 'bat']) {
+    const file = join(w.project, 'codex.' + ext)
+    if (ext !== 'exe') await writeFile(file, shim)
+    assert.throws(() => w.resolve(file), /project_path/)
+  }
+  const path = process.env.PATH
+  try {
+    process.env.PATH = w.project
+    assert.equal(w.resolve(), undefined)
+  } finally { process.env.PATH = path }
+  assert.throws(() => w.resolve('codex.exe'), /unsafe_path/)
+  const alias = join(w.root, 'alias')
+  await symlink(w.project, alias, 'junction')
+  assert.throws(() => w.resolve(join(alias, 'codex.exe')), /unsafe_path/)
+  const exe = join(w.root, 'codex.exe')
+  await symlink(fake, exe, 'file')
+  assert.throws(() => w.resolve(exe), /unsafe_path/)
+  await rm(exe)
+  await link(fake, exe)
+  assert.throws(() => w.resolve(exe), /unsafe_path/)
+  await rm(exe)
+  await copyFile(fake, exe)
+  const grant = file => execFileSync(join(process.env.SystemRoot, 'System32', 'icacls.exe'),
+    [file, '/grant', '*S-1-1-0:(M)'], { shell: false })
+  grant(exe)
+  assert.throws(() => w.resolve(exe), /unsafe_acl/)
+  await rm(exe)
+  await copyFile(fake, exe)
+  assert.ok(w.resolve(exe))
+  grant(w.root)
+  assert.throws(() => w.resolve(exe), /unsafe_acl/)
+})
+
+test('A38 remote submission canceled without receipt stays pending_verification', async t => {
+  const { AgentHub, AgentStore, discover } = await import('../../server/eyes/agents/index.ts')
+  const { windowsCliResolver } = await import('../../desktop/platform/cli.ts')
+  const w = await workspace(t)
+  const store = new AgentStore(w.root, [w.project])
+  const tool = await discover(store, {
+    name: 'codex', owner: w.owner, resolver: windowsCliResolver, confirmedPath: await direct(w.root),
+    projects: [w.project], identity: () => ({ machine: 'runner', account: 'offline', login: 'present' }),
+  })
+  assert.ok(tool.cache)
+  const hub = new AgentHub(store, async approval => approval.fingerprint)
+  const requestId = randomUUID()
+  hub.registerUnderstanding({ id: 'fixture', recipient: 'offline', tool, async analyze(run) {
+    run.submitted()
+    hub.cancel(requestId)
+    run.signal.throwIfAborted()
+  } })
+  const result = await hub.run({
+    requestId, projectId: 'p', boardId: 'b', group: 'g', slot: 's', intentVersion: 'i', executionVersion: 'e',
+    rulesVersion: 'r', adapter: 'fixture', role: 'understanding', model: 'fixture', purpose: 'verify',
+    prompt: 'offline', images: [], transparent: false, cost: 'unknown',
+  })
+  assert.deepEqual(result, { status: 'pending_verification', reason: 'remote_unknown' })
+})

@@ -1,0 +1,121 @@
+import assert from 'node:assert/strict'
+import { fork, spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { readFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
+import { join } from 'node:path'
+import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+import { windowsCliResolver } from '../../desktop/platform/cli.ts'
+import { processExists } from '../../desktop/platform/process.ts'
+import { installNode, literal, taskLaunch, workspace } from './t26-fixtures.mjs'
+
+const child = fileURLToPath(new URL('t04-child.mjs', import.meta.url))
+async function released(port) {
+  const server = createServer()
+  try {
+    server.listen(port, '127.0.0.1')
+    await once(server, 'listening')
+    await new Promise(resolve => server.close(resolve))
+    return true
+  } catch (e) { if (e.code !== 'EADDRINUSE') throw e; return false }
+}
+async function until(start, limit, check) {
+  for (;;) {
+    const ok = await check()
+    const elapsed = performance.now() - start
+    assert.ok(elapsed <= limit, 'deadline exceeded: ' + elapsed)
+    if (ok) return +elapsed.toFixed(3)
+    await delay(10)
+  }
+}
+const dead = pids => pids.every(pid => !processExists(pid))
+async function tree(root, name, depth = 2) {
+  const ids = []
+  const start = performance.now()
+  for (let n = depth; n >= 0; n--) {
+    await until(start, 12000, async () => {
+      try {
+        const data = await readFile(join(root, name + n), 'utf8')
+        if (!data) return false
+        const entry = JSON.parse(data)
+        assert.equal(entry.literal, literal)
+        assert.ok(Number.isSafeInteger(entry.pid) && entry.pid > 0 && processExists(entry.pid))
+        ids.push(entry.pid)
+        return true
+      } catch (e) { if (e.code !== 'ENOENT') throw e; return false }
+    })
+  }
+  return ids
+}
+async function fixture(t) {
+  const w = await workspace(t)
+  const exe = await installNode(w.root)
+  const other = spawn(exe, [child, w.root, 'other', '0', literal], { shell: false, stdio: 'ignore' })
+  const exited = once(other, 'exit')
+  const stop = async () => { other.kill('SIGKILL'); await exited }
+  try {
+    assert.deepEqual(await tree(w.root, 'other', 0), [other.pid])
+    return { ...w, exe, other, stop }
+  } catch (error) { await stop(); throw error }
+}
+
+for (const mode of ['exit', 'SIGKILL']) {
+  test('A38 cancel A, B and unrelated survive, authority host ' + mode, { timeout: 45000 }, async t => {
+    const { root, project, exe, other, stop } = await fixture(t)
+    const host = fork(new URL('t26-host.mjs', import.meta.url), [root, project, exe, child], {
+      execArgv: ['--import', 'tsx'], env: { ...process.env, EYES_WORKSPACE_ROOT: join(root, 'workspace') },
+    })
+    const exit = once(host, 'exit')
+    try {
+      const [{ port, supervisors }] = await Promise.race([
+        once(host, 'message'), exit.then(() => { throw new Error('Host exited early') }),
+      ])
+      assert.equal(await released(port), false)
+      const [a, b] = await Promise.all([tree(root, 'A'), tree(root, 'B')])
+      a.push(supervisors[0])
+      b.push(supervisors[1])
+      assert.equal(new Set([...a, ...b, other.pid]).size, 9)
+      assert.ok([...a, ...b, other.pid].every(processExists))
+      const cancel = performance.now()
+      host.send('cancel')
+      assert.equal((await once(host, 'message'))[0], 'canceled')
+      const cancelMs = await until(cancel, 5000, () => dead(a))
+      assert.ok([...b, other.pid].every(processExists))
+      assert.equal(await released(port), false)
+      const start = performance.now()
+      if (mode === 'exit') host.send('exit')
+      else assert.ok(host.kill(mode))
+      const [serviceMs, portMs, treeMs] = await Promise.all([
+        until(start, 3000, () => !processExists(host.pid)),
+        until(start, 3000, () => released(port)),
+        until(start, 5000, () => dead(b)),
+      ])
+      const result = await exit
+      assert.deepEqual(result, mode === 'exit' ? [0, null] : [null, mode])
+      assert.ok(processExists(other.pid) && other.exitCode === null && other.signalCode === null)
+      t.diagnostic(JSON.stringify({ mode, result, cancelMs, serviceMs, portMs, treeMs, unrelatedAlive: true }))
+    } finally { host.kill('SIGKILL'); await exit; await stop() }
+  })
+}
+
+for (const fault of ['timeout', 'supervisor SIGKILL']) {
+  test('A38 ' + fault + ' closes Job without killing unrelated process', { timeout: 30000 }, async t => {
+    const { root, project, owner, exe, other, stop } = await fixture(t)
+    try {
+      const entry = windowsCliResolver.resolve('agy', [project], exe)
+      const start = performance.now()
+      const task = entry.start(owner, 'fault', taskLaunch(root, 'fault', child, fault === 'timeout' ? 6000 : 30000))
+      const ids = await tree(root, 'fault')
+      assert.ok(processExists(task.pgid))
+      if (fault !== 'timeout') process.kill(task.pgid, 'SIGKILL')
+      const trigger = fault === 'timeout' ? start + 6000 : performance.now()
+      assert.equal(await task.done, fault === 'timeout' ? 'timeout' : 'failed')
+      const treeMs = await until(trigger, 5000, () => dead([task.pgid, ...ids]))
+      assert.ok(treeMs >= -5)
+      assert.ok(processExists(other.pid) && other.exitCode === null)
+      t.diagnostic(JSON.stringify({ fault, treeMs, unrelatedAlive: true }))
+    } finally { await owner.close(); await stop() }
+  })
+}

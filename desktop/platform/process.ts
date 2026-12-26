@@ -11,6 +11,7 @@ export interface Launch {
   home?: string;
   codexHome?: string;
   expectedFile?: string;
+  windowsTarget?: import('./win32-cli').WindowsTarget;
 }
 
 export interface ManagedTask {
@@ -20,7 +21,7 @@ export interface ManagedTask {
   done: Promise<'completed' | 'failed' | 'canceled' | 'timeout'>;
 }
 
-// T26 can supply a Job Object owner implementing the same lifetime contract.
+export { WindowsProcessOwner } from './win32-process';
 export interface ProcessOwner {
   start(taskId: string, launch: Launch): ManagedTask;
   cancel(taskId: string): Promise<void>;

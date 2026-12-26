@@ -5,6 +5,8 @@ import { homedir } from 'node:os';
 import { dirname, parse, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Launch, ProcessOwner } from './process';
 
+export { windowsCliResolver } from './win32-cli';
+
 export type CliName = 'codex' | 'agy';
 export interface CliResolver {
   resolve(name: CliName, projectRoots: readonly string[], confirmedPath?: string): CliEntry | undefined;
