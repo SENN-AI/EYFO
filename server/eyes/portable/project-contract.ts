@@ -48,20 +48,20 @@ function scanString(value: string) {
   check(!secret.test(normalized) && !structure.test(normalized) && !localPath.test(normalized), 'private_data');
 }
 
-function scan(value: unknown, depth = 0) {
+function scan(value: unknown, inspect = scanString, depth = 0) {
   check(depth < 64, 'invalid_document');
-  if (typeof value === 'string') scanString(value);
+  if (typeof value === 'string') inspect(value);
   if (!value || typeof value !== 'object') return;
   check(Array.isArray(value) || Object.getPrototypeOf(value) === Object.prototype, 'invalid_document');
   for (const [key, child] of Object.entries(value)) {
-    scanString(key);
+    inspect(key);
     check(!sensitiveKey.test(key.normalize('NFKC').replace(/[^a-z0-9]/gi, '')), 'private_data');
-    scan(child, depth + 1);
+    scan(child, inspect, depth + 1);
   }
 }
 
 // JSON.parse keeps the last duplicate key, which would hide earlier private values.
-function parseDocument(bytes: Buffer) {
+function parseDocument(bytes: Buffer, inspect = scanString) {
   check(bytes.length <= 16 << 20, 'file_too_large');
   try {
     const raw = new TextDecoder('utf8', { fatal: true }).decode(bytes);
@@ -77,7 +77,7 @@ function parseDocument(bytes: Buffer) {
         keys.add(key);
       }
     }
-    scan(value);
+    scan(value, inspect);
     return value;
   } catch (error) {
     if (error instanceof PortableError) throw error;
@@ -151,6 +151,44 @@ export function loadManifest(bytes: Buffer) {
 
 const c2paUuid = Buffer.from('6332706100110010800000aa00389b71', 'hex');
 
+// Provenance may contain public URIs and self#jumbf links. Apply the project
+// secret rules without treating those links as local paths or canvas copy.
+function scanC2paText(value: string) {
+  const text = value.normalize('NFKC').replace(/\\\//g, '/');
+  const local = /(?:file:|[a-z]:(?:\\|\/(?!\/))|\\\\[\w.-]+\\|~\/|\/(?:Users|home|root|private|var|tmp|etc|Volumes|Applications|Library|System)\/)/i;
+  check(!secret.test(text) && !local.test(text), 'private_data');
+  for (const [, key] of text.matchAll(/\b([\w.-]{1,128})["']?\s*[:=]/g)) {
+    check(!sensitiveKey.test(key.replace(/[^a-z0-9]/gi, '')), 'private_data');
+  }
+}
+
+function scanC2paChildren(data: Buffer, depth = 0) {
+  check(depth < 32, 'private_metadata');
+  let offset = 0;
+  while (offset < data.length) {
+    const remaining = data.length - offset;
+    // Some stores carry a plain text tail after the description.
+    if (remaining < 8 || data[offset] !== 0) {
+      scanC2paText(data.toString('utf8', offset));
+      return;
+    }
+    const length = data.readUInt32BE(offset);
+    const type = data.toString('latin1', offset + 4, offset + 8);
+    const header = length === 1 ? 16 : 8;
+    check(remaining >= header, 'private_metadata');
+    const size = length === 1 ? Number(data.readBigUInt64BE(offset + 8)) : length || remaining;
+    check(size >= header && size <= remaining, 'private_metadata');
+    const payload = data.subarray(offset + header, offset + size);
+    if (type === 'jumb') scanC2paChildren(payload, depth + 1);
+    else {
+      scanC2paText(payload.toString('utf8'));
+      // Decode escaped keys/values and reject duplicate keys as in project JSON.
+      if (type === 'json') parseDocument(payload, scanC2paText);
+    }
+    offset += size;
+  }
+}
+
 // Standard C2PA Content Credentials (PNG caBX chunk, JUMBF superbox).
 // Accept at most one bounded C2PA manifest store box on non-preview raster
 // assets while continuing to reject forged/arbitrary chunks and private data.
@@ -161,6 +199,7 @@ function checkC2paBox(data: Buffer) {
   const descLength = data.readUInt32BE(8);
   check(descLength >= 25 && 8 + descLength <= data.length && data.toString('latin1', 12, 16) === 'jumd', 'private_metadata');
   check(data.subarray(16, 32).equals(c2paUuid), 'private_metadata');
+  scanC2paChildren(data.subarray(8));
 }
 
 // Raster assets stay byte-identical. Reject private metadata, extra payloads

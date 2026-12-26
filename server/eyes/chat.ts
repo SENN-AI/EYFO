@@ -33,11 +33,16 @@ export function conversation() {
     const { blocks } = board;
     const results = records.filter(r => r.reader === null || r.inputs.length);
     const locked = blocks.filter(b => b.data.locked || b.data.groupContentLocked || b.data.groupContentsLocked || b.data.groupPositionLocked);
-    if (/(?:别|不要|不用|无需|不必|不想|不再|不|停止|取消)\s*(?:再|帮我|继续|去|给我)*\s*(?:生图|生成|出图|绘制|画)|^(?:don['’]t|do not|stop)\s+(?:draw|generat)/i.test(text)) {
-      return answer('本条消息不会发起生图。可以继续讨论画布或选中要调整的对象。');
+    // Replacement copy is data, never another instruction or a target.
+    const edit = /^(?:请帮我|请|帮我)?(?:把|将)?(.*?(?:标题|文字|文本|这段|那段|选中的|它))\s*(?:改成|改为|换成|替换为)\s*(.+)$/.exec(text);
+    const instruction = edit ? text.slice(0, -edit[2].length).trimEnd() : text;
+    const command = instruction.replace(/^(?:请帮我|请|帮我)\s*/, '').replace(/[\s。！!]/g, '');
+    const negated = /^(?:我|我们|请|帮我|先|暂时|现在|还是|暂且|就)*(?:别|不要|不用|无需|不必|不想|不再|不需要|停止|取消)/;
+    if (negated.test(command) || /(?:别|不要|不用|无需|不必|不想|不再|不需要|不|停止|取消)(?:再|帮我|继续|去|给我)*(?:生图|生成|出图|绘制|画)|^(?:don['’]t|donot|stop)(?:draw|generat)/i.test(command)) {
+      return answer('本条消息不会发起生图，也不会采纳或修改画布。');
     }
     const question = /[?？]|怎么|如何|建议|哪些|多少|怎么样|好不好|是否|能否|能不能|可不可以|有没有|为什么|几张|什么|[吗呢][。！!]?$|讨论|点评|评价|评估|分析一下|觉得|看看|看一下|^(?:what|how|why|can you)\b/i;
-    if (question.test(text) || /^(?:你好|谢谢|帮助|当前状态|查看(?:候选|锁)|(?:请|请帮我|帮我)?分析)/.test(text)) {
+    if (question.test(instruction) || /^(?:你好|谢谢|帮助|当前状态|查看(?:候选|锁)|(?:请|请帮我|帮我)?分析)/.test(instruction)) {
       if (selected.length === 1) remember(selected[0]);
       const state = `当前画布有 ${blocks.length} 个节点，选中 ${selected.length} 个，${locked.length} 个锁定，${results.length} 张候选。`;
       const hint = !blocks.length ? results.length ? '点开候选查看选稿，采纳后可调整位置。' : '可以描述想画的主体、色调和风格。'
@@ -45,8 +50,7 @@ export function conversation() {
       return answer(state + (board.layers[0].locked ? '画布已锁定。' : '') + (locked.length ? '锁定项包括' +
         locked.slice(0, 3).map(b => b.data.title).join('、') + '。' : '') + hint);
     }
-    if (/^(?:画一|生成|绘制|做一张|设计一张|draw |generate |create )/i.test(text)) return { kind: 'image' };
-    const command = text.replace(/^(?:请帮我|请|帮我)\s*/, '').replace(/[\s。！!]/g, '');
+    if (/^(?:画一|生成|绘制|做一张|设计一张|draw |generate |create )/i.test(instruction)) return { kind: 'image' };
     for (const [pattern, action, label] of actions) {
       if (pattern.test(command)) {
         if (action === 'export' && !blocks.length) return answer('画布还是空的，请先添加内容或采纳候选。');
@@ -54,7 +58,6 @@ export function conversation() {
         return { kind: 'work', action, label, message: action === 'export' ? '将 PNG 保存到本地导出目录。' : '请确认工作台操作。' };
       }
     }
-    const edit = /^(?:请帮我|请|帮我)?(?:把|将)?(.*?(?:标题|文字|文本|这段|那段|选中的|它))\s*(?:改成|改为|换成|替换为)\s*(.+)$/.exec(text);
     const move = /(?:放到|放在|移到|移动到|往|向|居)(?:画布的?)?([左右中])(?:侧|边|间)?(?:移动?|挪)?(?:一点|一些)?[。！!]*$/.exec(command);
     const adopted = /刚[才刚]?采纳/.test(edit?.[1] ?? command);
     const latest = adopted ? results.find(r => r.adopted) : results[0];

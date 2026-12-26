@@ -80,6 +80,12 @@ export async function verify(page, missing) {
     await page.waitForFunction(x => document.querySelector('.react-flow__node')?.style.transform.includes((x + 32) + 'px'),
       x, { timeout: 5000 })
     assert.equal((await blocks())[0].position.x, x + 32)
+    await send('把标题改成用户评价')
+    await wait('.eyes-proposal .eyes-primary')
+    assert.match(await page.snapshot(), /确认改字/)
+    await page.click(button('确认改字'))
+    await page.waitForFunction(() => document.querySelector('.eyes-card p')?.textContent === '用户评价', undefined, { timeout: 5000 })
+    assert.equal((await blocks())[0].data.body, '用户评价')
   }
   return report
 }
@@ -131,6 +137,12 @@ export async function verifyDelayed(page) {
   await confirm()
   await release()
   await wait('.eyes-count')
+  for (const text of ['我不需要生图', '别把刚生成的放到左边']) {
+    await send(text)
+    await wait('.eyes-proposal')
+    assert.match(await page.snapshot(), /本条消息不会发起生图/)
+    assert.equal(await page.evaluate(() => !!document.querySelector('.eyes-approval,.eyes-proposal button')), false)
+  }
   await send('把刚生成的放到左边')
   await wait('.eyes-proposal .eyes-primary')
   assert.match(await page.snapshot(), /采纳并放到画布左边/)

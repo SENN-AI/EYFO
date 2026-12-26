@@ -24,7 +24,7 @@ import { approve, fixture as billingFixture, providerId, submission, target } fr
 import { operationError, post } from '../../src/eyes/workbench.ts'
 import { BillingLedger } from '../../server/eyes/authority/billing-ledger.ts'
 import { fileName } from '../../server/eyes/portable/path-guard.ts'
-import { openPortableProject } from '../../server/eyes/portable/project-contract.ts'
+import { openPortableProject, verifyCandidatePng } from '../../server/eyes/portable/project-contract.ts'
 import { savePortableProject, recoverToDirectory } from '../../server/eyes/portable/safe-store.ts'
 
 const png = color => sharp({ create: { width: 64, height: 32, channels: 3, background: color } }).png().toBuffer()
@@ -2193,13 +2193,15 @@ for (const mode of ['direct', 'reference', 'timeout', 'after-timeout']) {
   })
 }
 
-function decoratedPng(type, data) {
+function decoratedPng(type, data, contentType = 'json', nested = false) {
   const u32 = n => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b }
   const box = (name, bytes) => Buffer.concat([u32(8 + bytes.length), Buffer.from(name), bytes])
-  if (type === 'caBX') data = box('jumb', Buffer.concat([
-    box('jumd', Buffer.concat([Buffer.from('6332706100110010800000aa00389b71', 'hex'), Buffer.from('\x03c2pa\0')])),
-    box('json', data),
-  ]))
+  if (type === 'caBX') {
+    const description = box('jumd', Buffer.concat([Buffer.from('6332706100110010800000aa00389b71', 'hex'), Buffer.from('\x03c2pa\0')]))
+    const content = box(contentType, data)
+    const child = nested ? box('jumb', Buffer.concat([description, content])) : content
+    data = box('jumb', Buffer.concat([description, child]))
+  }
   const chunk = Buffer.concat([Buffer.from(type), data])
   return Buffer.concat([output.subarray(0, 33), u32(data.length), chunk, u32(crc32(chunk)), output.subarray(33)])
 }
@@ -2303,4 +2305,67 @@ test('Privacy | gallery rejects a private PNG at publish, interrupted recovery a
   await assert.rejects(store.image(entry.id), { code: 'private_metadata' })
   await assert.rejects(store.adopt(entry.id, await f.version(), () => true, hash), { code: 'private_metadata' })
   assert.equal((await f.snapshot()).board.selectedCandidateId, undefined)
+})
+
+for (const [field, value] of [['prompt', '秘密需求'], ['access_token', 'tok123']]) {
+  test('Review | C2PA JSON with only ' + field + ' cannot verify or publish a candidate', async t => {
+    const f = await fixture(t)
+    f.persist = true
+    f.output = decoratedPng('caBX', Buffer.from(JSON.stringify({ [field]: value })))
+    const offer = await f.command('preview', await directPlan(f))
+    assert.equal(offer.firstVerification, true)
+    assert.equal((await f.confirm(offer)).status, 'pending_verification')
+    assert.notEqual(f.raster(), 'verified')
+    assert.deepEqual((await f.command('status')).candidates, [])
+    assert.deepEqual(await f.command('results'), [])
+    assert.deepEqual(f.calls, ['verify'])
+  })
+}
+
+test('Review | a negated drawing request stays local', async t => {
+  const f = await fixture(t)
+  const reply = await chat(f, '我不需要生图')
+  assert.equal(reply.kind, 'answer')
+  assert.match(reply.message, /不会/)
+  assert.deepEqual(f.calls, [])
+})
+
+test('Review | a negated move never proposes adoption of the latest eligible drawing', async t => {
+  const f = await fixture(t)
+  await f.confirm(await f.command('preview', await directPlan(f)))
+  const before = await f.snapshot()
+  assert.equal((await chat(f, '把刚生成的放到左边')).kind, 'adopt')
+  const reply = await chat(f, '别把刚生成的放到左边')
+  assert.equal(reply.kind, 'answer')
+  assert.match(reply.message, /不会/)
+  assert.deepEqual(await f.snapshot(), before)
+  assert.deepEqual(f.calls, ['create'])
+})
+
+test('Review | replacement copy is literal even when it includes an opinion, negation or target', async t => {
+  const f = await fixture(t)
+  const board = await f.edit(note)
+  const id = board.blocks.at(-1).blockId
+  for (const text of ['用户评价', '我不需要生图', '别把刚生成的放到左边', '选中的图片怎么样？']) {
+    const reply = await chat(f, '把标题改成' + text)
+    assert.equal(reply.kind, 'edit', text)
+    assert.deepEqual(reply.action, { kind: 'changeText', id, text })
+  }
+  assert.equal((await chat(f, '别把标题改成用户评价')).kind, 'answer')
+  assert.deepEqual(await f.snapshot(), board)
+  assert.deepEqual(f.calls, [])
+})
+
+test('Review | C2PA child text and nested JSON apply secret, field and path checks while allowing public provenance', async () => {
+  const verify = (text, type = 'json') => verifyCandidatePng(decoratedPng('caBX', Buffer.from(text), type, true))
+  for (const key of ['prompt', 'access_token', 'api_key', 'authorization', 'password', 'cookie']) {
+    await assert.rejects(verify(key + ': hidden', 'xml '), { code: 'private_data' })
+    await assert.rejects(verify(JSON.stringify({ entries: [{ [key]: 'hidden' }] })), { code: 'private_data' })
+  }
+  for (const text of ['{"pro\\u006dpt":"hidden"}', '{"source":"\\/home\\/alice\\/draft.png"}',
+    '{"source":"C:\\\\Users\\\\Alice\\\\draft.png"}', '{"note":"Bearer abcdefgh"}']) {
+    await assert.rejects(verify(text), { code: 'private_data' })
+  }
+  await verify(JSON.stringify({ actions: [{ action: 'c2pa.created', source: 'https://example.org/creator',
+    url: 'self#jumbf=/c2pa/assertions/c2pa.actions' }] }))
 })
