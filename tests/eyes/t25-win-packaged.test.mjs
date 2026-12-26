@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join, relative, resolve } from 'node:path'
 import test from 'node:test'
@@ -109,12 +109,18 @@ test('A36/A03 win32-x64 packaged image, service matrix and teardown', { timeout:
     }
     console.log('Installation manifest unchanged after all three checks')
     const fonts = join(bundle, 'resources', 'fonts')
-    assert.equal(entry(join(fonts, 'NotoSansSC-EYES.ttf')),
-      '8516a75a9d33624b3307b8a3f633ce4e3fc8a578e90a59040759cbe703e8cda1')
-    const coverage = (await readFile(join(fonts, 'coverage.txt'), 'utf8')).replaceAll('\r\n', '\n')
-    assert.equal(createHash('sha256').update(coverage).digest('hex'),
-      'fec840d247c17b641217e9d9b3c61c0adc6f5eeb39c313dfb7fc67fa65b6267a')
-    assert.deepEqual(await readFile(join(fonts, 'LICENSE.txt')), await readFile(resolve('assets/fonts/LICENSE.txt')))
+    const expected = {
+      'NotoSansSC-EYES.ttf': '8516a75a9d33624b3307b8a3f633ce4e3fc8a578e90a59040759cbe703e8cda1',
+      'coverage.txt': 'fec840d247c17b641217e9d9b3c61c0adc6f5eeb39c313dfb7fc67fa65b6267a',
+      'LICENSE.txt': '8eda11e8493c7e646084d9189261ff585501fccfc610395256f66b61ab4c3b45',
+    }
+    assert.deepEqual((await readdir(fonts)).sort(), Object.keys(expected).sort())
+    for (const [name, hash] of Object.entries(expected)) {
+      const file = join(fonts, name)
+      const info = await lstat(file)
+      assert.ok(info.isFile() && info.nlink === 1)
+      assert.equal(entry(file), hash, name)
+    }
     await packagedDiscovery(root, asar)
     assert.deepEqual(manifest(bundle, true), before)
   } finally {
@@ -134,7 +140,7 @@ async function packagedDiscovery(root, asar) {
     const { once } = require('node:events')
     const { join } = require('node:path')
     const { randomBytes } = require('node:crypto')
-    const { writeFileSync } = require('node:fs')
+    const { existsSync, writeFileSync } = require('node:fs')
     const assert = require('node:assert/strict')
     app.whenReady().then(async () => {
       const workspace = join(app.getPath('userData'), 'workspace')
@@ -153,6 +159,7 @@ async function packagedDiscovery(root, asar) {
         assert.equal(type, 'ready')
         const origin = 'http://127.0.0.1:' + port
         const projectId = 'proj_eyes'
+        assert.equal(existsSync(join(app.getPath('userData'), 'eyes-agents')), false)
         const response = await fetch(origin + '/api/eyes/generation', {
           method: 'POST', signal: AbortSignal.timeout(50000),
           headers: { origin, 'x-eyes-project': projectId, 'x-eyes-session': token, 'content-type': 'application/json' },
@@ -173,4 +180,18 @@ async function packagedDiscovery(root, asar) {
   if (result.error) throw result.error
   assert.equal(result.status, 0, 'packaged tools discovery failed')
   assert.equal(await readFile(join(cwd, 'discovery.ok'), 'utf8'), 'empty')
+
+  // An empty HTTP fallback cannot produce both fresh, unverified observations.
+  const agents = join(cwd, 'eyes-agents')
+  const names = await readdir(agents)
+  assert.ok(!names.includes('receipts.v1.jsonl') && !names.some(name => name.endsWith('.claim') || name.startsWith('turn-')))
+  const generations = new Set()
+  for (const name of ['codex', 'agy']) {
+    const file = createHash('sha256').update(name).digest('hex') + '.json'
+    const cache = JSON.parse(await readFile(join(agents, file), 'utf8'))
+    assert.match(cache.generation, /^[0-9a-f-]{36}$/)
+    assert.deepEqual(cache, { schemaVersion: 1, generation: cache.generation, identity: null, profiles: {} })
+    generations.add(cache.generation)
+  }
+  assert.equal(generations.size, 2)
 }

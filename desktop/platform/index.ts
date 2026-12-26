@@ -1,6 +1,7 @@
 import { type CliName, macCliResolver, windowsCliResolver, prepareWindowsResolver } from './cli';
 import { MacProcessOwner, WindowsProcessOwner, type ProcessOwner } from './process';
-import { lstatSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { mkdir, lstat } from 'node:fs/promises';
 import path from 'node:path';
 import type { UtilityProcess } from 'electron';
@@ -37,21 +38,32 @@ export async function projectPaths(workspace: string) {
   };
 }
 
-// Resolve relative to this module, never the working directory or a project.
+const fontHashes = {
+  'NotoSansSC-EYES.ttf': '8516a75a9d33624b3307b8a3f633ce4e3fc8a578e90a59040759cbe703e8cda1',
+  'coverage.txt': 'fec840d247c17b641217e9d9b3c61c0adc6f5eeb39c313dfb7fc67fa65b6267a',
+  'LICENSE.txt': '8eda11e8493c7e646084d9189261ff585501fccfc610395256f66b61ab4c3b45',
+};
+
 // The bundled CJS entry is one level below app.asar (or the development root).
 export function bundledFontDir() {
   const here = import.meta.dirname;
+  if (!path.isAbsolute(here)) throw new Error('Unsafe font directory');
   const root = path.basename(here) === 'dist-electron' ? path.dirname(here) : path.resolve(here, '../..');
-  const assets = path.basename(root) === 'app.asar' ? path.dirname(root) : path.join(root, 'assets');
+  const packaged = path.basename(root) === 'app.asar';
+  const assets = packaged ? path.dirname(root) : path.join(root, 'assets');
   const directory = path.join(assets, 'fonts');
-  if (!path.isAbsolute(here) || !lstatSync(assets).isDirectory() || !lstatSync(directory).isDirectory()
-    || path.relative(realpathSync.native(assets), realpathSync.native(directory)) !== 'fonts') {
-    throw new Error('Unsafe font directory');
+  for (const dir of packaged ? [assets, directory] : [root, assets, directory]) {
+    if (!lstatSync(dir).isDirectory() || path.relative(dir, realpathSync.native(dir))) {
+      throw new Error('Unsafe font directory');
+    }
   }
-  for (const name of ['NotoSansSC-EYES.ttf', 'coverage.txt', 'LICENSE.txt']) {
+  const names = readdirSync(directory);
+  if (names.length !== Object.keys(fontHashes).length) throw new Error('Unexpected font resources');
+  for (const [name, sha256] of Object.entries(fontHashes)) {
     const file = path.join(directory, name);
     const info = lstatSync(file);
-    if (!info.isFile() || info.nlink !== 1 || path.relative(realpathSync.native(directory), realpathSync.native(file)) !== name) {
+    if (!names.includes(name) || !info.isFile() || info.nlink !== 1 || path.relative(file, realpathSync.native(file))
+      || createHash('sha256').update(readFileSync(file)).digest('hex') !== sha256) {
       throw new Error('Unsafe font resource');
     }
   }

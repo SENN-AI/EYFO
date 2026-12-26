@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cp, link, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { cp, link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve, win32 } from 'node:path'
@@ -46,6 +46,19 @@ function platform(process, overrides = {}, directory = '') {
   return module.exports
 }
 
+async function checkDiscovery(store, identities) {
+  const names = await readdir(store.root)
+  assert.ok(!names.includes('receipts.v1.jsonl') && !names.some(name => name.endsWith('.claim') || name.startsWith('turn-')))
+  const generations = new Set()
+  for (const name of ['codex', 'agy']) {
+    const cache = JSON.parse(await readFile(join(store.root, digest(name) + '.json'), 'utf8'))
+    assert.match(cache.generation, /^[0-9a-f-]{36}$/)
+    assert.deepEqual(cache, { schemaVersion: 1, generation: cache.generation, identity: identities[name], profiles: {} })
+    generations.add(cache.generation)
+  }
+  assert.equal(generations.size, 2)
+}
+
 test('native generation host, version-only platform preparation and machine binding', async t => {
   const { root, workspace } = await fixture(t)
   const host = generationHost(workspace)
@@ -55,37 +68,57 @@ test('native generation host, version-only platform preparation and machine bind
   assert.ok(host.owner instanceof (windows ? WindowsProcessOwner : MacProcessOwner))
   assert.match(host.machine(), /^[a-f0-9]{64}$/)
   const cli = createCliPlatform(host.owner)
-  const prepared = await cli.prepare('codex', [workspace])
-  assert.equal(prepared.owner, host.owner)
-  const entry = prepared.resolver.resolve('codex', [workspace])
-  if (entry) entry.assertCurrent()
-  if (windows) {
-    assert.throws(() => prepared.resolver.resolve('agy', [workspace]), /scope changed/)
-    const w = await windowsWorkspace(t)
-    const source = join(w.root, 'probe.cs')
-    const confirmedPath = join(w.root, 'codex.exe')
-    await writeFile(source, `
-      using System;
-      using System.IO;
-      class Probe {
-        static void Main(string[] args) {
-          File.AppendAllText("seen.txt", String.Join(" ", args) + Environment.NewLine);
-          if (args.Length != 1 || args[0] != "--version") Environment.Exit(1);
-          Console.WriteLine("codex-cli 1.2.3");
-        }
-      }`)
+  if (!windows) {
+    const prepared = await cli.prepare('codex', [workspace])
+    assert.equal(prepared.owner, host.owner)
+    prepared.resolver.resolve('codex', [workspace])?.assertCurrent()
+    return
+  }
+
+  // Explicit private paths for both tools. Never probe an installed runner CLI.
+  const w = await windowsWorkspace(t)
+  const store = new AgentStore(root, [workspace])
+  const source = join(w.root, 'probe.cs')
+  await writeFile(source, `
+    using System;
+    using System.IO;
+    using System.Reflection;
+    class Probe {
+      static void Main(string[] args) {
+        string file = Assembly.GetExecutingAssembly().Location;
+        File.AppendAllText(file + ".seen", args.Length + ":" + String.Join(" ", args) + Environment.NewLine);
+        if (args.Length != 1 || args[0] != "--version") Environment.Exit(1);
+        Console.WriteLine(Path.GetFileName(file) == "agy.exe" ? "1.6.4" : "codex-cli 1.2.3");
+      }
+    }`)
+  const identities = {}
+  const paths = {}
+  for (const name of ['codex', 'agy']) {
+    const confirmedPath = paths[name] = join(w.root, name + '.exe')
     execFileSync(join(process.env.SystemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
       ['/nologo', '/out:' + confirmedPath, source], { shell: false, cwd: w.root })
-    const tool = await discover(new AgentStore(root, [workspace]), {
-      owner: host.owner, projects: [workspace], name: 'codex', confirmedPath,
+    const prepared = await cli.prepare(name, [workspace], confirmedPath)
+    assert.equal(prepared.owner, host.owner)
+    const entry = prepared.resolver.resolve(name, [workspace], confirmedPath)
+    entry.assertCurrent()
+    const other = name === 'codex' ? 'agy' : 'codex'
+    assert.throws(() => prepared.resolver.resolve(other, [workspace], confirmedPath), /scope changed/)
+    const tool = await discover(store, {
+      owner: host.owner, projects: [workspace], name, confirmedPath,
       identity: () => ({ machine: host.machine(), account: 'offline', login: 'present' }),
     })
-    assert.equal(tool.version, '1.2.3')
+    assert.equal(tool.version, name === 'codex' ? '1.2.3' : '1.6.4')
     assert.equal(tool.entry.executable, confirmedPath)
-    assert.equal((await readFile(join(w.root, 'seen.txt'), 'utf8')).trim(), '--version')
-    await host.owner.close()
-    await assert.rejects(cli.prepare('agy', [workspace]), { name: 'AbortError' })
+    assert.equal(tool.entry.identity, entry.identity)
+    assert.match(tool.key, /^[a-f0-9]{64}$/)
+    identities[name] = tool.key
   }
+  await host.owner.close()
+  await assert.rejects(cli.prepare('agy', [workspace], paths.agy), { name: 'AbortError' })
+  for (const path of Object.values(paths)) {
+    assert.equal(await readFile(path + '.seen', 'utf8'), '1:--version\r\n')
+  }
+  await checkDiscovery(store, identities)
 })
 
 test('desktop runtime without either CLI never starts a process or creates a turn', async t => {
@@ -98,6 +131,7 @@ test('desktop runtime without either CLI never starts a process or creates a tur
   const runtime = desktopRuntime(workspace)
   t.after(() => runtime.close())
   assert.deepEqual(await runtime.tools(), { reader: [], writer: [] })
+  await checkDiscovery(runtime.store, { codex: null, agy: null })
   await assert.rejects(runtime.adapters('codex-vision'), /Codex unavailable/)
   assert.deepEqual(attempts, ['codex', 'agy', 'codex'])
   assert.equal(start.mock.callCount(), 0)
@@ -199,12 +233,15 @@ test('Windows default discovery prepares each scope on the same owner and only p
   assert.equal((await probe('agy')).status, 'pending_verification')
   assert.equal(identities, 0)
   outcome = 'installed'
+  const identitiesByTool = {}
   for (const name of ['codex', 'agy']) {
     const tool = await probe(name)
     assert.equal(tool.version, '1.6.4')
     assert.equal(tool.status, 'pending_verification')
     assert.ok(tool.key)
+    identitiesByTool[name] = tool.key
   }
+  await checkDiscovery(store, identitiesByTool)
   assert.deepEqual(launches, [[true, '--version'], [true, '--version']])
   assert.equal(signals.length, 4)
   assert.ok(signals.every(signal => signal === owner.signal))
@@ -223,8 +260,10 @@ test('development and packaged fonts are readable by sharp, pinned and outside a
   for (const directory of [source, fonts]) {
     assert.equal(digest(await readFile(join(directory, 'NotoSansSC-EYES.ttf'))),
       '8516a75a9d33624b3307b8a3f633ce4e3fc8a578e90a59040759cbe703e8cda1')
-    assert.equal(digest((await readFile(join(directory, 'coverage.txt'), 'utf8')).replaceAll('\r\n', '\n')),
+    assert.equal(digest(await readFile(join(directory, 'coverage.txt'))),
       'fec840d247c17b641217e9d9b3c61c0adc6f5eeb39c313dfb7fc67fa65b6267a')
+    assert.equal(digest(await readFile(join(directory, 'LICENSE.txt'))),
+      '8eda11e8493c7e646084d9189261ff585501fccfc610395256f66b61ab4c3b45')
     const render = await loadPosterFont(directory)
     const result = await render({ text: '中文', size: 24, color: '#ffffff', bounds: { x: 0, y: 0, width: 120, height: 60 } })
     assert.ok(result.measurement.bounds.width > 0)
@@ -236,4 +275,74 @@ test('development and packaged fonts are readable by sharp, pinned and outside a
   await rename(coverage, outside)
   await link(outside, coverage)
   assert.throws(packaged.bundledFontDir, /Unsafe font resource/)
+})
+
+test('Forge and development lookup reject redirected source directories, hard links and changed bytes', async t => {
+  const { root } = await fixture(t)
+  const assets = join(root, 'assets')
+  const fonts = join(assets, 'fonts')
+  await cp(bundledFontDir(), fonts, { recursive: true })
+  const config = await readFile(resolve('forge.config.cjs'), 'utf8')
+  const load = () => {
+    const module = {}
+    runInNewContext(config, { module, require, __dirname: root })
+    return module.exports
+  }
+  const dev = platform(process, {}, join(root, 'dist-electron'))
+  assert.equal(load().packagerConfig.extraResource[0], fonts)
+  assert.equal(dev.bundledFontDir(), fonts)
+  for (const directory of [assets, fonts]) {
+    const target = join(root, 'alternate')
+    await rename(directory, target)
+    await symlink(target, directory, 'junction')
+    assert.throws(load, /Unsafe font directory/)
+    assert.throws(dev.bundledFontDir, /Unsafe font directory/)
+    await unlink(directory)
+    await rename(target, directory)
+  }
+  for (const name of ['NotoSansSC-EYES.ttf', 'coverage.txt', 'LICENSE.txt']) {
+    const file = join(fonts, name)
+    const alias = join(root, 'extra')
+    await link(file, alias)
+    assert.throws(load, /Unsafe font resource/)
+    assert.throws(dev.bundledFontDir, /Unsafe font resource/)
+    await unlink(alias)
+    const bytes = await readFile(file)
+    await writeFile(file, Buffer.from(bytes).fill(0, 0, 4))
+    assert.throws(load, /Unsafe font resource/)
+    assert.throws(dev.bundledFontDir, /Unsafe font resource/)
+    await writeFile(file, bytes)
+  }
+  assert.equal(dev.bundledFontDir(), fonts)
+})
+
+test('postPackage and packaged lookup independently reject replaced resources after copying', async t => {
+  const { root } = await fixture(t)
+  const config = require('../../forge.config.cjs')
+  const resources = join(root, 'resources')
+  const fonts = join(resources, 'fonts')
+  await cp(bundledFontDir(), fonts, { recursive: true })
+  const verify = () => config.hooks.postPackage(config, { platform: 'win32', arch: 'x64', outputPaths: [root] })
+  const app = platform(process, {}, join(resources, 'app.asar', 'dist-electron'))
+  await verify()
+  assert.equal(app.bundledFontDir(), fonts)
+  for (const name of ['NotoSansSC-EYES.ttf', 'coverage.txt', 'LICENSE.txt']) {
+    const file = join(fonts, name)
+    const alias = join(root, 'extra')
+    await link(file, alias)
+    await assert.rejects(verify, /Unsafe font resource/)
+    assert.throws(app.bundledFontDir, /Unsafe font resource/)
+    await unlink(alias)
+    const bytes = await readFile(file)
+    await writeFile(file, Buffer.concat([bytes, Buffer.from('\r\n')]))
+    await assert.rejects(verify, /Unsafe font resource/)
+    assert.throws(app.bundledFontDir, /Unsafe font resource/)
+    await writeFile(file, bytes)
+  }
+  await verify()
+  const redirected = join(root, 'alternate')
+  await rename(fonts, redirected)
+  await symlink(redirected, fonts, 'junction')
+  await assert.rejects(verify, /Unsafe font directory/)
+  assert.throws(app.bundledFontDir, /Unsafe font directory/)
 })
