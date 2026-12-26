@@ -1,28 +1,33 @@
 import { createInterface } from 'node:readline';
-import { constants } from 'node:fs';
-import { mkdtemp, open, realpath, rm, symlink } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
-import { codexLogin, within } from '../../../desktop/platform/cli';
+import { mkdtemp, symlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import { codexLogin } from '../../../desktop/platform/cli';
 import type { ManagedTask, ProcessOwner } from '../../../desktop/platform/process';
 import type { Discovered } from './discovery';
 import type { ExecutionAdapter, ImageEvent, Run, UnderstandingAdapter } from './hub';
-import { digest, type AgentStore } from './store';
+import { digest } from './store';
 
 // Only this trusted protocol adapter interprets provider messages. Agent text
 // is never parsed for paths, commands, event IDs or generated image data.
 type Wire = Record<string, any>;
 type Stage = 'account' | 'capability' | 'thread' | 'turn' | 'image_started' |
-  'image_completed' | 'turn_completed' | 'saved_file' | 'inline' | 'attachment';
+  'image_completed' | 'turn_completed' | 'saved_file';
 
 function rpc(task: ManagedTask) {
   const lines = createInterface({ input: task.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
   let sequence = 0;
+  let generationStarted = false;
   const events: Wire[] = [];
   async function next(): Promise<Wire> {
     const { value, done } = await lines.next();
     if (done || value.length > 48 * 1024 * 1024) throw new Error('Invalid server response');
     const message = JSON.parse(value);
     if (message.error || message.method === 'error' || (message.method && message.id != null)) throw new Error('Unexpected server request');
+    // Check at ingress, even when turn/start has not replied yet.
+    if (message.method === 'item/started' && message.params?.item?.type === 'imageGeneration') {
+      if (generationStarted) throw new Error('Duplicate generation');
+      generationStarted = true;
+    }
     return message;
   }
   function send(method: string, params: Wire, id?: number) {
@@ -40,28 +45,15 @@ function rpc(task: ManagedTask) {
   return { request, send, event: async () => events.shift() ?? await next() };
 }
 
-async function savedImage(root: string, file: string) {
-  if (!isAbsolute(file)) throw new Error('Invalid output location');
-  const target = await realpath(file);
-  if (target !== file || !within(join(root, 'generated_images'), target)) throw new Error('Untrusted output location');
-  const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const stat = await handle.stat();
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 32 * 1024 * 1024) throw new Error('Invalid output');
-    return await handle.readFile();
-  } finally { await handle.close(); }
-}
-
 interface CodexOptions {
   tool: Discovered;
   owner: ProcessOwner;
-  store: AgentStore;
   plan: string;
   onStage?: (stage: Stage) => void;
 }
 
 async function turn(options: CodexOptions, run: Run, raster: boolean) {
-  const { owner, store, tool, plan, onStage } = options;
+  const { owner, tool, plan, onStage } = options;
   const { request, signal } = run;
   const { requestId, model } = request;
   const login = codexLogin();
@@ -69,11 +61,10 @@ async function turn(options: CodexOptions, run: Run, raster: boolean) {
   tool.check();
   // Do not inherit project configuration, hooks, MCP servers, personal
   // instructions, shell environment or private sessions. No credential copy.
-  const root = await mkdtemp(join(store.root, 'turn-'));
+  const { root, home } = run.turn;
   let startedTask = false;
   const stop = () => { void owner.cancel(requestId); };
   try {
-    const home = await mkdtemp(join(root, 'home-'));
     const cwd = await mkdtemp(join(root, 'work-'));
     await symlink(login.file, join(home, 'auth.json'));
     signal.throwIfAborted();
@@ -146,28 +137,15 @@ async function turn(options: CodexOptions, run: Run, raster: boolean) {
     }
     if (!raster) return { text, actualModel: thread.model as string };
     if (!image) throw new Error('Text only');
-    let bytes: Buffer;
-    if (image.savedPath) {
-      bytes = await savedImage(home, image.savedPath);
-      onStage?.('saved_file');
-    } else {
-      const inline = image.result || (await client.request('thread/images/read',
-        { threadId, turnId, itemId: image.id, index: 0 })).result;
-      if (typeof inline !== 'string' || !inline) throw new Error('Missing pixels');
-      bytes = Buffer.from(inline.replace(/^data:image\/(png|jpeg|webp);base64,/, ''), 'base64');
-      onStage?.(image.result ? 'inline' : 'attachment');
-    }
+    if (typeof image.savedPath !== 'string' || !image.savedPath) throw new Error('Missing generated file');
+    onStage?.('saved_file');
     return {
-      type: 'imageGeneration', requestId, eventId: image.id as string, bytes,
+      type: 'imageGeneration', requestId, eventId: image.id as string, savedPath: image.savedPath as string,
       actualModel: 'unknown', evidence: [],
     } satisfies ImageEvent;
   } finally {
     signal.removeEventListener('abort', stop);
-    try {
-      if (startedTask) await owner.cancel(requestId);
-    } finally {
-      await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-    }
+    if (startedTask) await owner.cancel(requestId);
   }
 }
 
@@ -188,7 +166,7 @@ export function codexAdapters(options: CodexOptions) {
     async generate(run) {
       if (run.request.images.length) throw new Error('Reference support not verified');
       const event = await turn(options, run, true);
-      if (!event.bytes) throw new Error('Missing image');
+      if (!event.savedPath) throw new Error('Missing image');
       return event;
     },
   };

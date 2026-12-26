@@ -38,7 +38,7 @@ export async function discover(store: AgentStore, options: DiscoveryOptions) {
     return { ...reset('pending_verification'), entry, version };
   }
   const fingerprint = (value: Identity) => digest(JSON.stringify([
-    name, entry.identity, version, value.machine, value.account, value.login,
+    'file-evidence-v2', name, entry.identity, version, value.machine, value.account, value.login,
   ]));
   const key = fingerprint(user);
   const accountHash = digest(user.account);
@@ -47,6 +47,7 @@ export async function discover(store: AgentStore, options: DiscoveryOptions) {
     status: 'pending_verification' as const, entry, version, key, cache, accountHash,
     check(profile = '') {
       try {
+        entry.assertCurrent();
         if (fingerprint(identity()) === key) return cache.read(profile);
       } catch { /* invalidate below */ }
       store.observe(name, null);

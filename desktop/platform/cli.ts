@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, parse, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Launch, ProcessOwner } from './process';
 
 export type CliName = 'codex' | 'agy';
@@ -22,17 +22,34 @@ export function rejectProject(file: string, roots: readonly string[]) {
   }
 }
 
+// Check every path component, including the system root. Explicit confirmation
+// selects a location, and never relaxes the ownership or mode checks.
 function fingerprint(file: string) {
-  const stat = lstatSync(file, { bigint: true });
-  if (!stat.isFile() || stat.nlink !== 1n || (stat.mode & 0o002n) !== 0n) throw new Error('Unsafe CLI');
+  if (!isAbsolute(file) || realpathSync(file) !== file) throw new Error('Non-canonical CLI');
+  const owner = BigInt(process.getuid!());
+  const directories = [];
+  for (let part = file; ; part = dirname(part)) {
+    const stat = lstatSync(part, { bigint: true });
+    if ((stat.uid !== 0n && stat.uid !== owner) || (stat.mode & 0o022n) !== 0n) throw new Error('Unsafe CLI');
+    if (part === file) {
+      if (!stat.isFile() || stat.nlink !== 1n) throw new Error('Unsafe CLI');
+      directories.push([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('-'));
+    } else {
+      if (!stat.isDirectory()) throw new Error('Unsafe CLI directory');
+      directories.push([stat.dev, stat.ino, stat.uid, stat.mode].join('-'));
+    }
+    if (dirname(part) === part) break;
+  }
   accessSync(file, constants.X_OK);
-  return [stat.dev, stat.ino, stat.size, stat.ctimeNs].join('-');
+  return directories.join('/');
 }
 
 export interface CliEntry {
   readonly name: CliName;
   readonly executable: string;
   readonly identity: string;
+  readonly probeCwd: string;
+  assertCurrent(): void;
   start(owner: ProcessOwner, id: string, launch: Omit<Launch, 'executable'>): ReturnType<ProcessOwner['start']>;
 }
 
@@ -50,17 +67,18 @@ export const macCliResolver: CliResolver = {
     for (const entry of entries) {
       try {
         rejectProject(entry, roots);
-        const executable = realpathSync(entry);
-        rejectProject(executable, roots);
-        if (confirmedPath === undefined && executable !== appCodex &&
-            ![local, '/opt/homebrew', '/usr/local'].some(root => within(root, executable))) continue;
+        // Never follow a link into an arbitrary sibling, package prefix or project.
+        const executable = entry;
         const stamp = fingerprint(executable);
         const identity = createHash('sha256').update(executable + stamp).digest('hex');
+        const assertCurrent = () => {
+          rejectProject(executable, roots);
+          if (fingerprint(executable) !== stamp) throw new Error('CLI changed');
+        };
         return Object.freeze({
-          name, executable, identity,
+          name, executable, identity, probeCwd: parse(executable).root, assertCurrent,
           start(owner: ProcessOwner, id: string, launch: Omit<Launch, 'executable'>) {
-            rejectProject(entry, roots);
-            if (realpathSync(entry) !== executable || fingerprint(executable) !== stamp) throw new Error('CLI changed');
+            assertCurrent();
             return owner.start(id, { ...launch, executable, expectedFile: stamp });
           },
         });
@@ -71,7 +89,7 @@ export const macCliResolver: CliResolver = {
 
 export async function versionOf(entry: CliEntry, owner: ProcessOwner) {
   const id = randomUUID();
-  const task = entry.start(owner, id, { cwd: '/', argv: ['--version'], timeoutMs: 5000 });
+  const task = entry.start(owner, id, { cwd: entry.probeCwd, argv: ['--version'], timeoutMs: 5000 });
   task.stdin.end();
   let output = '';
   try {

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
+import { execFileSync, fork } from 'node:child_process'
+import { once } from 'node:events'
 import { randomUUID } from 'node:crypto'
-import { chmod, link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, cp, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -14,7 +16,14 @@ async function workspace(t) {
   const project = join(root, '项目')
   const userData = join(root, 'userData')
   const file = join(root, 'codex')
-  const owner = new MacProcessOwner()
+  const launches = []
+  class RecordingOwner extends MacProcessOwner {
+    start(id, launch) {
+      launches.push({ executable: launch.executable, argv: [...launch.argv] })
+      return super.start(id, launch)
+    }
+  }
+  const owner = new RecordingOwner()
   await Promise.all([project, userData].map(dir => mkdir(dir)))
   t.after(async () => { await owner.close(); await rm(root, { recursive: true, force: true }) })
   const store = new AgentStore(userData, [project])
@@ -25,7 +34,7 @@ async function workspace(t) {
       "if(process.argv[2]!=='--version') process.exit(1);console.log(" + JSON.stringify(version) + ")")
     await chmod(file, 0o700)
   }
-  return { root, project, userData, file, owner, store, options, user, install, probe: () => discover(store, options) }
+  return { root, project, userData, file, owner, launches, store, options, user, install, probe: () => discover(store, options) }
 }
 
 const request = (extra = {}) => ({
@@ -39,12 +48,36 @@ const authorize = async scope => scope.fingerprint
 test('A05 real local tools, exact resolved executable for probe and launch, no turn', async t => {
   const w = await workspace(t)
   for (const name of ['agy', 'codex']) {
-    const options = { ...w.options, name, confirmedPath: undefined,
+    const installed = join(homedir(), '.local', 'bin', name)
+    let expected = await realpath(installed)
+    let confirmedPath
+    if (name === 'codex' && expected.startsWith('/Applications/') && ((await lstat('/Applications')).mode & 0o022)) {
+      // Never execute through a group-writable ancestor. Verify a complete
+      // signed local fixture in an isolated private tree, without changing the Mac.
+      assert.equal(macCliResolver.resolve(name, [w.project], installed), undefined)
+      assert.equal(macCliResolver.resolve(name, [w.project], expected), undefined)
+      const bundle = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app'
+      assert.equal(expected, join(bundle, 'Contents/MacOS/codex'))
+      const copy = join(w.root, 'CodexCLI.app')
+      await cp(bundle, copy, { recursive: true })
+      execFileSync('/usr/bin/codesign', ['--verify', '--strict',
+        '-R=anchor apple generic and identifier "codex" and certificate leaf[subject.OU] = "2DC432GLL2"', copy])
+      expected = confirmedPath = join(copy, 'Contents/MacOS/codex')
+      t.diagnostic('group-writable app directory rejected, signed Codex fixture verified')
+    }
+    const options = { ...w.options, name, confirmedPath,
       identity: () => ({ machine: 'local', account: '', login: 'unknown' }) }
+    w.launches.length = 0
     const info = await discover(w.store, options)
     assert.equal(info.status, 'pending_verification')
-    assert.equal(info.entry.executable, await realpath(join(homedir(), '.local', 'bin', name)))
+    assert.equal(info.entry.executable, expected)
     assert.equal(await versionOf(info.entry, w.owner), info.version)
+    const argv = name === 'codex' ? ['app-server', '--help'] : ['--help']
+    const task = info.entry.start(w.owner, 'help', { argv, cwd: w.root, timeoutMs: 5000 })
+    task.stdin.end()
+    task.stdout.resume()
+    assert.equal(await task.done, 'completed')
+    assert.deepEqual(w.launches, [['--version'], ['--version'], argv].map(args => ({ executable: expected, argv: args })))
     t.diagnostic(name + ' ' + info.version)
   }
 })
@@ -180,6 +213,7 @@ test('A05 app-server protocol rejects text, wrong turn, script/SVG, corrupt byte
   assert.ok(codexLogin())
   const png = await sharp({ create: { width: 13, height: 9, channels: 3, background: 'green' } }).png().toBuffer()
   await writeFile(w.file, '#!' + process.execPath + '\n' + `
+    require('node:fs').appendFileSync(process.argv[1] + '.paths', process.argv[1] + '\\n')
     if (process.argv[2] === '--version') { console.log('1.0.0'); process.exit() }
     const send = value => console.log(JSON.stringify(value))
     require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
@@ -191,12 +225,18 @@ test('A05 app-server protocol rejects text, wrong turn, script/SVG, corrupt byte
       if (method === 'modelProvider/capabilities/read') return ok({imageGeneration:true})
       if (method === 'thread/start') return ok({thread:{id:'t'},model:params.model,modelProvider:'openai'})
       if (method !== 'turn/start') process.exit(2)
-      ok({turn:{id:'turn'}})
       const kind = params.input[0].text
+      if (kind !== 'double-early') ok({turn:{id:'turn'}})
+      if (kind.startsWith('double')) {
+        for (const id of ['one','two']) send({method:'item/started',params:{threadId:'t',turnId:'turn',item:{type:'imageGeneration',id}}})
+        // A correct adapter interrupts before a reply or completion is available.
+        setTimeout(() => process.exit(2), 6000)
+        return
+      }
       const item = {type:kind === 'text' ? 'agentMessage' : kind === 'script' ? 'commandExecution' : 'imageGeneration',
         id:'unique',status:'completed',result:kind === 'svg' ? Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>').toString('base64')
           : kind === 'bad' ? 'YQ==' : '${png.toString('base64')}'}
-      if (kind === 'saved' || kind === 'outside' || kind === 'symlink') {
+      if (['saved','outside','symlink','bad','svg','wrong','script','text'].includes(kind)) {
         const fs = require('node:fs')
         const dir = process.env.CODEX_HOME + '/generated_images'
         fs.mkdirSync(dir)
@@ -218,20 +258,33 @@ test('A05 app-server protocol rejects text, wrong turn, script/SVG, corrupt byte
   hub.registerExecution(adapters.orchestration)
   assert.equal((await hub.run(request({ adapter: 'codex' }))).reason, 'text_only')
   assert.equal(hub.capabilities('execution', 'codex-image-generation', 'fixture').mask, 'unsupported')
-  for (const prompt of ['text', 'wrong', 'script', 'svg', 'bad', 'outside', 'symlink']) {
+  for (const prompt of ['text', 'wrong', 'script', 'svg', 'bad', 'outside', 'symlink', 'inline']) {
     assert.notEqual((await hub.run(request({ prompt }))).status, 'candidate_ready')
     assert.equal(hub.capabilities('execution', 'codex-image-generation', 'fixture').raster, 'pending_verification')
   }
-  const saved = await hub.run(request({ prompt: 'saved' }))
+  for (const prompt of ['double', 'double-early']) {
+    const start = performance.now()
+    assert.equal((await hub.run(request({ prompt }))).status, 'pending_verification')
+    assert.ok(performance.now() - start < 3000)
+    assert.equal(hub.capabilities('execution', 'codex-image-generation', 'fixture').raster, 'pending_verification')
+  }
+  const input = request({ prompt: 'saved' })
+  const saved = await hub.run(input)
   assert.equal(saved.status, 'candidate_ready')
   assert.deepEqual(await readFile(saved.candidate.file), png)
-  const result = await hub.run(request())
-  assert.equal(result.status, 'candidate_ready')
-  assert.deepEqual(await readFile(result.candidate.file), png)
-  assert.equal(result.candidate.width, 13)
+  assert.equal(saved.candidate.width, 13)
   assert.equal(hub.capabilities('execution', 'codex-image-generation', 'fixture').raster, 'verified')
   assert.equal((await hub.run(request({ purpose: 'create', model: 'different' }))).reason, 'pending_verification')
-  assert.notEqual((await hub.run(request())).status, 'candidate_ready')
+  const count = w.launches.length
+  assert.equal((await hub.run(input)).status, 'pending_verification')
+  assert.equal(w.launches.length, count)
+  assert.notEqual((await hub.run(request({ prompt: 'saved' }))).status, 'candidate_ready')
+  assert.equal(hub.capabilities('execution', 'codex-image-generation', 'fixture').raster, 'pending_verification')
+  assert.deepEqual(w.launches[0].argv, ['--version'])
+  assert.ok(w.launches.slice(1).every(launch => launch.argv[0] === 'app-server'))
+  assert.deepEqual(w.launches.map(x => x.executable), Array(13).fill(w.file))
+  assert.deepEqual((await readFile(w.file + '.paths', 'utf8')).trim().split('\n'), Array(13).fill(w.file))
+  assert.equal((await readdir(w.store.root)).some(name => name.startsWith('turn-')), false)
 })
 
 test('A05 per-feature proof and A06 evaluator are independent, approved copies are immutable to caller', async t => {
@@ -257,8 +310,11 @@ test('A05 per-feature proof and A06 evaluator are independent, approved copies a
     acceptsReference: true,
     async generate(run) {
       run.submitted()
+      await mkdir(run.turn.output)
+      const savedPath = join(run.turn.output, 'fixture.png')
+      await writeFile(savedPath, png)
       return { requestId: run.request.requestId, eventId: randomUUID(), type: 'imageGeneration',
-        bytes: png, evidence: ['transparent'], actualModel: 'fixture' }
+        savedPath, evidence: ['transparent'], actualModel: 'fixture' }
     },
   })
   const pending = hub.run(request({ role: 'understanding', adapter: 'fixture', images: [challenge],
@@ -295,4 +351,172 @@ test('A05 changes during approval abort dispatch and stale results cannot restor
   assert.throws(() => tool.cache.update({ raster: 'verified' }), /Stale verification/)
   w.user.account = 'one'
   assert.deepEqual((await w.probe()).check(), {})
+})
+
+test('A05 rejects writable ancestors and files, redirected folders and aliases outside exact install locations', async t => {
+  const w = await workspace(t)
+  await w.install()
+  const resolve = path => macCliResolver.resolve('codex', [w.project], path)
+  const first = resolve(w.file)
+  assert.ok(first)
+  await chmod(w.root, 0o770)
+  assert.equal(resolve(w.file), undefined)
+  await assert.rejects(versionOf(first, w.owner))
+  await chmod(w.root, 0o700)
+  await chmod(w.file, 0o720)
+  assert.equal(resolve(w.file), undefined)
+  await chmod(w.file, 0o700)
+  const alias = join(w.root, 'alias')
+  await symlink(w.root, alias)
+  assert.equal(resolve(join(alias, 'codex')), undefined)
+  const previous = process.env.HOME
+  process.env.HOME = w.root
+  t.after(() => { process.env.HOME = previous })
+  const bin = join(w.root, '.local', 'bin')
+  await mkdir(join(bin, 'untrusted'), { recursive: true })
+  const target = join(bin, 'untrusted', 'codex')
+  await writeFile(target, 'not a CLI', { mode: 0o700 })
+  await symlink(target, join(bin, 'codex'))
+  assert.notEqual(resolve()?.executable, target)
+})
+
+test('A05 retry same request after pre-submit failure only, even across restarts', async t => {
+  const w = await workspace(t)
+  await w.install()
+  const tool = await w.probe()
+  const input = request()
+  let attempts = 0
+  let submitted = 0
+  const run = async () => {
+    const hub = new AgentHub(new AgentStore(w.userData, [w.project]), authorize)
+    hub.registerExecution({ id: input.adapter, tool, recipient: 'fixture', features: [], raster: 'native_tool',
+      async generate(run) {
+        if (++attempts === 1) throw new Error('local setup failed')
+        run.submitted()
+        submitted++
+        throw new Error('lost reply')
+      } })
+    return hub.run(input)
+  }
+  assert.equal((await run()).status, 'pre_submit_failed')
+  assert.equal((await run()).status, 'pending_verification')
+  assert.equal((await run()).status, 'pending_verification')
+  assert.equal(submitted, 1)
+  assert.equal(attempts, 2)
+  const log = await readFile(join(w.store.root, 'receipts.v1.jsonl'), 'utf8')
+  assert.deepEqual(log.trim().split('\n').map(line => JSON.parse(line).status),
+    ['pre_submit_failed', 'submitted', 'pending_verification'])
+})
+
+test('A05 role and model capabilities must still hold after approval and at submission', async t => {
+  const w = await workspace(t)
+  await w.install()
+  const tool = await w.probe()
+  for (const role of ['execution', 'understanding']) {
+    for (const phase of ['approval', 'submit']) {
+      const input = request({ role, purpose: role === 'execution' ? 'create' : 'analyze' })
+      const profile = JSON.stringify([role, input.adapter, input.model])
+      const capability = role === 'execution' ? 'raster' : 'vision'
+      tool.cache.update({ [capability]: 'verified' }, profile)
+      const invalidate = () => tool.cache.update({ [capability]: 'pending_verification' }, profile)
+      const hub = new AgentHub(w.store, async scope => {
+        if (phase === 'approval') invalidate()
+        return scope.fingerprint
+      })
+      let entered = false
+      let sent = false
+      const invoke = async run => {
+        entered = true
+        if (phase === 'submit') invalidate()
+        run.submitted()
+        sent = true
+        throw new Error('unexpected dispatch')
+      }
+      const base = { id: input.adapter, recipient: 'fixture', tool }
+      hub.registerExecution({ ...base, features: [], raster: 'native_tool', generate: invoke })
+      hub.registerUnderstanding({ ...base, analyze: invoke })
+      const result = await hub.run(input)
+      assert.equal(entered, phase === 'submit')
+      assert.equal(sent, false)
+      assert.ok(['failed', 'pre_submit_failed'].includes(result.status))
+    }
+  }
+})
+
+test('A05 recovery only reaps marked dead turns, never follows auth or directory links', async t => {
+  const w = await workspace(t)
+  const target = join(w.project, 'keep')
+  await writeFile(target, 'fixture')
+  const unrelated = join(w.store.root, 'turn-' + randomUUID())
+  await mkdir(unrelated)
+  const alias = join(w.store.root, 'turn-' + randomUUID())
+  await symlink(w.project, alias)
+  const live = w.store.beginTurn()
+  const host = fork(new URL('t04-orphan.mjs', import.meta.url), [w.userData, w.project, target], {
+    execArgv: ['--import', 'tsx'], env: {},
+  })
+  const exited = once(host, 'exit')
+  t.after(async () => { host.kill('SIGKILL'); await exited })
+  const [turn] = await Promise.race([once(host, 'message'), exited.then(() => { throw new Error('early exit') })])
+  const auth = join(turn.home, 'auth.json')
+  new AgentStore(w.userData, [w.project])
+  assert.ok((await lstat(auth)).isSymbolicLink())
+  const marker = await readFile(join(turn.root, '.owner.json'))
+  await writeFile(join(unrelated, '.owner.json'), marker)
+  host.kill('SIGKILL')
+  assert.deepEqual(await exited, [null, 'SIGKILL'])
+  new AgentStore(w.userData, [w.project])
+  await assert.rejects(lstat(turn.root), { code: 'ENOENT' })
+  assert.ok((await lstat(live.root)).isDirectory())
+  assert.ok((await lstat(alias)).isSymbolicLink())
+  assert.deepEqual(await readFile(join(unrelated, '.owner.json')), marker)
+  assert.equal(await readFile(target, 'utf8'), 'fixture')
+})
+
+test('A05 generic execution contract cannot certify inline or pre-existing files', async t => {
+  const w = await workspace(t)
+  await w.install()
+  const tool = await w.probe()
+  const hub = new AgentHub(w.store, authorize)
+  const bytes = await sharp({ create: { width: 7, height: 8, channels: 3, background: 'blue' } }).png().toBuffer()
+  hub.registerExecution({ id: 'fixture', tool, recipient: 'test', features: [], raster: 'native_tool',
+    async generate(run) {
+      await mkdir(run.turn.output)
+      const savedPath = join(run.turn.output, 'old.png')
+      if (run.request.prompt === 'old') await writeFile(savedPath, bytes)
+      run.submitted()
+      return { requestId: run.request.requestId, eventId: randomUUID(), type: 'imageGeneration',
+        bytes, savedPath: run.request.prompt === 'old' ? savedPath : undefined, evidence: [] }
+    } })
+  for (const prompt of ['inline', 'old']) {
+    const result = await hub.run(request({ adapter: 'fixture', prompt }))
+    assert.equal(result.status, prompt === 'inline' ? 'pending_verification' : 'pre_submit_failed')
+    assert.equal(hub.capabilities('execution', 'fixture', 'fixture').raster, 'pending_verification')
+  }
+})
+
+test('A05 two authorities racing the same request can only cross submission once', async t => {
+  const w = await workspace(t)
+  await w.install()
+  const tool = await w.probe()
+  const input = request({ role: 'understanding', adapter: 'reader', images: [{ role: 'reference', bytes: Buffer.from('test') }] })
+  const barrier = Promise.withResolvers()
+  let ready = 0
+  let sent = 0
+  function create() {
+    const hub = new AgentHub(new AgentStore(w.userData, [w.project]), authorize, () => true)
+    hub.registerUnderstanding({ tool, id: 'reader', recipient: 'fixture', async analyze(run) {
+      if (++ready === 2) barrier.resolve()
+      await barrier.promise
+      run.submitted()
+      sent++
+      return { text: 'fixture', actualModel: 'fixture' }
+    } })
+    return hub
+  }
+  const results = await Promise.all([create().run(input), create().run(input)])
+  assert.deepEqual(results.map(result => result.status).sort(), ['completed', 'pending_verification'])
+  assert.equal((await create().run(input)).status, 'pending_verification')
+  assert.equal(sent, 1)
+  assert.equal(ready, 2)
 })

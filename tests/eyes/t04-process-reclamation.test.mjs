@@ -77,7 +77,7 @@ for (const mode of ['exit', 'SIGKILL']) {
     const cancel = performance.now()
     host.send('cancel')
     assert.deepEqual(await once(host, 'message'), ['canceled', undefined])
-    const cancelMs = await until(cancel, 5000, () => a.every(pid => !alive(pid)))
+    const cancelMs = await until(cancel, 5000, () => a.every(pid => !alive(pid)) && !alive(-groups[0]))
     assert.ok([...b, ...unrelated].every(alive))
     assert.equal(await released(port), false)
     const start = performance.now()
@@ -85,7 +85,7 @@ for (const mode of ['exit', 'SIGKILL']) {
     else host.kill(mode)
     const [serviceMs, treeMs] = await Promise.all([
       until(start, 3000, () => !alive(host.pid) && released(port)),
-      until(start, 5000, () => b.every(pid => !alive(pid))),
+      until(start, 5000, () => b.every(pid => !alive(pid)) && !alive(-groups[1])),
     ])
     assert.deepEqual(await exit, mode === 'exit' ? [0, null] : [null, mode])
     assert.ok(unrelated.every(alive))
@@ -93,14 +93,32 @@ for (const mode of ['exit', 'SIGKILL']) {
   })
 }
 
-test('A38 timeout reclaims the entire task', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'eyes-t04-timeout-'))
-  const owner = new MacProcessOwner()
-  t.after(async () => { await owner.close(); await rm(root, { recursive: true, force: true }) })
-  const task = owner.start('timeout', {
-    executable: process.execPath, argv: [child, root, 'timeout', '2', literal], cwd: root, timeoutMs: 1800,
+for (const fault of ['timeout', 'watchdog SIGKILL']) {
+  test('A38 ' + fault + ' reclaims pipes and tree while unrelated process lives', { timeout: 9000 }, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'eyes-t04-timeout-'))
+    const owner = new MacProcessOwner()
+    const other = spawn(process.execPath, [child, root, 'unrelated', '0', literal], { stdio: 'ignore', shell: false })
+    const otherExit = once(other, 'exit')
+    t.after(async () => {
+      other.kill('SIGKILL')
+      await otherExit
+      await owner.close()
+      await rm(root, { recursive: true, force: true })
+    })
+    const unrelated = await tree(root, 'unrelated', 0)
+    const start = performance.now()
+    const task = owner.start('fault', {
+      executable: process.execPath, argv: [child, root, 'fault', '2', literal],
+      cwd: root, timeoutMs: fault === 'timeout' ? 1800 : 30000,
+    })
+    const ids = await tree(root, 'fault')
+    assert.ok(alive(task.pgid))
+    if (fault !== 'timeout') process.kill(task.pgid, 'SIGKILL')
+    assert.equal(await task.done, fault === 'timeout' ? 'timeout' : 'failed')
+    if (fault === 'timeout') assert.ok(performance.now() - start >= 1750)
+    const elapsed = await until(start, 5000, () => !alive(task.pgid) && !alive(-task.pgid) && ids.every(pid => !alive(pid)))
+    await owner.cancel('fault')
+    assert.ok(unrelated.every(alive))
+    t.diagnostic(JSON.stringify({ fault, elapsed, unrelatedAlive: true }))
   })
-  const ids = await tree(root, 'timeout')
-  assert.equal(await task.done, 'timeout')
-  await until(performance.now(), 5000, () => ids.every(pid => !alive(pid)))
-})
+}
