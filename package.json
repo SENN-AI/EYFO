@@ -175,7 +175,8 @@
     "eyes:t05:offline:test": "node --import tsx --test tests/eyes/t05-*.test.mjs",
     "eyes:t04:test": "tsc -p desktop && node --import tsx --test tests/eyes/t04-*.test.mjs",
     "desktop:package:mac": "electron-forge package --platform=darwin --arch=arm64",
-    "desktop:package:win": "electron-forge package --platform=win32 --arch=x64"
+    "desktop:package:win": "electron-forge package --platform=win32 --arch=x64",
+    "eyes:t07:test": "tsc -p desktop && node --import tsx --test tests/eyes/t07-layer-switching.test.mjs"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.16",
