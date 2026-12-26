@@ -8,8 +8,8 @@ const service = await startAuthority(join(root, 'workspace'), randomBytes(32).to
 const controller = new AbortController()
 process.on('message', () => controller.abort())
 try {
-  await buildSupervisor(controller.signal, root, (loader, dir, compiler) => {
-    process.send({ loader, dir, compiler, port: service.port })
+  await buildSupervisor(controller.signal, root, (loader, dir, compiler, guard) => {
+    process.send({ loader, dir, compiler, guard, port: service.port })
   })
   throw new Error('Build completed before cancellation')
 } catch (error) {

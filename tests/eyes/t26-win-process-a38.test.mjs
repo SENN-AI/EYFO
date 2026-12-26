@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { fork, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile, rename } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -128,16 +128,16 @@ for (const mode of ['cancel', 'SIGKILL']) {
     })
     const exit = once(host, 'exit')
     try {
-      const [{ loader, compiler, port, dir }] = await Promise.race([
+      const [{ loader, guard, compiler, port, dir }] = await Promise.race([
         once(host, 'message'), exit.then(() => { throw new Error('Build host exited early') }),
       ])
-      assert.ok([host.pid, loader, compiler, other.pid].every(processExists))
+      assert.ok([host.pid, loader, guard, compiler, other.pid].every(processExists))
       const start = performance.now()
       if (mode === 'cancel') host.send('cancel')
       else assert.ok(host.kill('SIGKILL'))
       const [serviceMs, treeMs] = await Promise.all([
         until(start, 3000, () => !processExists(host.pid) && released(port)),
-        until(start, 5000, () => dead([loader, compiler])),
+        until(start, 5000, () => dead([loader, guard, compiler])),
       ])
       assert.deepEqual(await exit, mode === 'cancel' ? [0, null] : [null, 'SIGKILL'])
       await assert.rejects(readFile(dir), { code: 'ENOENT' })
@@ -159,4 +159,40 @@ test('A38 cancellation immediately after start is bounded and idempotent', async
     assert.ok(processExists(other.pid))
     t.diagnostic(JSON.stringify({ startup: 'cancel', treeMs, unrelatedAlive: true }))
   } finally { await owner.close(); await stop() }
+})
+
+test('A38 kill exception with synchronous re-entry has one bounded failure', async t => {
+  const { terminationGate } = await import('../../desktop/platform/win32-process.ts')
+  const { other, stop } = await fixture(t)
+  let calls = 0
+  const expiry = Promise.withResolvers()
+  const gate = terminationGate(() => {
+    calls++
+    try { return other.kill('INVALID_SIGNAL') }
+    finally { gate.request() }
+  }, expiry.resolve)
+  try {
+    const start = performance.now()
+    assert.equal(gate.request(), false)
+    gate.request()
+    await expiry.promise
+    assert.equal(calls, 1)
+    assert.ok(performance.now() - start < 3000)
+    assert.ok(processExists(other.pid))
+  } finally { gate.clear(); await stop() }
+})
+
+test('A37 running supervisor pins the installation directory against rename', async t => {
+  const { root, project, owner } = await workspace(t)
+  const bin = join(root, 'bin')
+  const moved = join(root, 'moved')
+  await mkdir(bin)
+  const entry = await windowsCliResolver.resolve('agy', [project], await installNode(bin))
+  const task = entry.start(owner, 'pin', taskLaunch(root, 'pin', child))
+  const ids = await tree(root, 'pin')
+  await assert.rejects(rename(bin, moved), e => ['EPERM', 'EBUSY', 'EACCES'].includes(e.code))
+  await owner.cancel('pin')
+  assert.equal(await task.done, 'canceled')
+  await until(performance.now(), 5000, () => dead([task.pgid, ...ids]))
+  await rename(bin, moved)
 })

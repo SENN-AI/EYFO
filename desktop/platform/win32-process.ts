@@ -7,6 +7,22 @@ import { supervisor } from './win32-host';
 
 type StopReason = 'timeout' | 'canceled';
 
+// ChildProcess.kill can throw or synchronously emit 'error'. Latch before
+// entering the OS operation and keep one bounded completion path in either case.
+export function terminationGate(send: () => boolean, expired: () => void) {
+  let requested = false;
+  let deadline: NodeJS.Timeout | undefined;
+  return {
+    request() {
+      if (requested) return;
+      requested = true;
+      deadline = setTimeout(expired, 2000);
+      try { return send(); } catch { return false; }
+    },
+    clear() { clearTimeout(deadline); },
+  };
+}
+
 export class WindowsProcessOwner implements ProcessOwner {
   private jobs = new Map<string, { task: ManagedTask; stop: (reason: StopReason) => void }>();
   private lifetime = new AbortController();
@@ -23,33 +39,30 @@ export class WindowsProcessOwner implements ProcessOwner {
     const host = supervisor({ target, parent: process.pid, argv, cwd, home, codexHome });
     const child = spawn(host.file, host.args, { ...host.options, stdio: ['pipe', 'pipe', 'ignore'] });
     let reason: StopReason | undefined;
-    let stopping = false;
     let failed = false;
-    let deadline: NodeJS.Timeout | undefined;
     let resolve!: (result: Awaited<ManagedTask['done']>) => void;
     const done: ManagedTask['done'] = new Promise(settle => { resolve = settle; });
     const finish = (code: number | null) => {
       child.off('close', finish);
       clearTimeout(timer);
-      clearTimeout(deadline);
+      termination.clear();
       this.jobs.delete(id);
       resolve(failed ? 'failed' : reason ?? (code === 0 ? 'completed' : 'failed'));
     };
+    const termination = terminationGate(() => child.kill('SIGKILL'), () => {
+      failed = true;
+      child.stdout.destroy();
+      child.stdin.destroy();
+      child.unref();
+      finish(null);
+    });
     const stop = (why?: StopReason) => {
-      if (stopping || child.exitCode !== null || child.signalCode !== null) return;
-      stopping = true; // kill may synchronously emit error
-      reason = why;
-      deadline = setTimeout(() => {
-        failed = true;
-        child.stdout.destroy();
-        child.stdin.destroy();
-        finish(null);
-      }, 2000);
-      try { if (!child.kill('SIGKILL')) failed = true; }
-      catch { failed = true; }
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      reason ??= why;
+      if (termination.request() === false) failed = true;
     };
     const timer = setTimeout(() => stop('timeout'), timeoutMs);
-    child.on('error', () => { failed = true; if (!stopping) stop(); });
+    child.on('error', () => { failed = true; stop(); });
     child.stdin.on('error', () => stop());
     child.once('close', finish);
     const task = { pgid: child.pid, stdin: child.stdin, stdout: child.stdout, done };

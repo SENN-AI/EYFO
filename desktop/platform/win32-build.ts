@@ -1,6 +1,7 @@
 import { supervisorSource } from './win32-source';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { lstat, open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -32,6 +33,40 @@ export function windowsSystem() {
   };
 }
 
+// libuv puts immediate children in a kill-on-close job with silent
+// breakaway for grandchildren. The short relay lets the compiler guard
+// finish its finally block when the authority dies. Only fixed code crosses
+// this boundary. The relay forwards one acknowledgment byte or EOF.
+function relayScript() {
+  return String.raw`
+$ErrorActionPreference = 'Stop'
+if ([Environment]::SystemDirectory -ne $env:PATH) { exit 2 }
+$start = [Diagnostics.ProcessStartInfo]::new([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName,
+  '-NoLogo -NoProfile -NonInteractive -Command ' + $env:EYES_BUILD)
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$start.RedirectStandardInput = $true
+$start.RedirectStandardOutput = $true
+$start.RedirectStandardError = $true
+$guard = [Diagnostics.Process]::Start($start)
+$out = $guard.StandardOutput.BaseStream.CopyToAsync([Console]::OpenStandardOutput())
+$err = $guard.StandardError.BaseStream.CopyToAsync([Console]::OpenStandardError())
+$answer = [byte[]]::new(1)
+$inputStream = [Console]::OpenStandardInput()
+$read = $inputStream.ReadAsync($answer, 0, 1)
+while (-not $guard.WaitForExit(10)) {
+  if ($read -and $read.IsCompleted) {
+    if ($read.Result -eq 1) { $guard.StandardInput.BaseStream.WriteByte($answer[0]) }
+    $guard.StandardInput.Close()
+    $read = $null
+  }
+}
+$out.Wait()
+$err.Wait()
+exit $guard.ExitCode
+`;
+}
+
 // No Add-Type, PATH lookup, script interpolation or writable handoff to the
 // loader. The compiler and its private directory belong to this short-lived
 // process, including when the authority disconnects during a cold build.
@@ -54,22 +89,14 @@ function CheckSecurity($acl, $managed, $volume) {
         ($rule.AccessMask -band $writes) -and $owners -notcontains $rule.SecurityIdentifier.Value) { throw 'acl' }
   }
 }
-function Digest($bytes) {
-  return [Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash([byte[]]$bytes))
-}
 function ReadPinned($path) {
   if ([int][IO.File]::GetAttributes($path) -band 0x410) { throw 'link' }
   $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
   try {
     CheckSecurity $stream.GetAccessControl() $true $false
     if ($stream.Length -le 0 -or $stream.Length -gt 1048576) { throw 'size' }
-    $copy = [IO.MemoryStream]::new()
-    $stream.CopyTo($copy)
-    $bytes = $copy.ToArray()
-    $stream.Position = 0
     $digest = [Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash($stream))
-    if ($digest -cne (Digest $bytes)) { throw 'digest' }
-    return @{handle=$stream; bytes=$bytes; digest=$digest}
+    return @{handle=$stream; digest=$digest}
   } catch { $stream.Dispose(); throw }
 }
 $created = $false
@@ -118,7 +145,7 @@ try {
   $child = [Diagnostics.Process]::Start($info)
   $child.StandardInput.Close()
   $out = $child.StandardOutput.ReadToEndAsync()
-  [Console]::Error.WriteLine('compiling=' + $child.Id + ';')
+  [Console]::Error.WriteLine('compiling=' + $child.Id + ',' + $PID + ';')
   while (-not $child.WaitForExit(20)) {
     if ($closed.IsCompleted -or $parent.HasExited) { throw 'canceled' }
   }
@@ -127,7 +154,14 @@ try {
     throw 'compiler'
   }
   $result = ReadPinned $dll
-  [Console]::Out.Write($result.digest + '.' + [Convert]::ToBase64String($result.bytes))
+  [Console]::Out.WriteLine($cs.digest + '.' + $result.digest)
+  while (-not $closed.IsCompleted) {
+    if ($parent.HasExited) { throw 'canceled' }
+    [Threading.Thread]::Sleep(10)
+  }
+  if ($closed.Result -ne 1) { throw 'canceled' }
+  CheckSecurity $cs.handle.GetAccessControl() $true $false
+  CheckSecurity $result.handle.GetAccessControl() $true $false
 } catch {
   if (-not $parent -or -not $parent.HasExited) {
     [Console]::Error.WriteLine($_.Exception.GetBaseException().GetType().Name + '/' + $_.InvocationInfo.ScriptLineNumber)
@@ -152,21 +186,40 @@ try {
 
 const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('base64');
 
+// The compiler guard still holds both streams without write/delete sharing.
+// Match the open file ID to the directory entry, disallow hardlinks and verify
+// the guard's handle digest before accepting bytes for the in-memory loader.
+async function readArtifact(file: string, expected: string) {
+  const handle = await open(file, 'r');
+  try {
+    const stat = await handle.stat({ bigint: true });
+    if (!stat.isFile() || stat.nlink !== 1n || !stat.ino || stat.size <= 0n || stat.size > 1048576n) {
+      throw new Error('Invalid build artifact');
+    }
+    const bytes = await handle.readFile();
+    const path = await lstat(file, { bigint: true });
+    if (!path.isFile() || path.nlink !== 1n || path.dev !== stat.dev || path.ino !== stat.ino
+      || path.size !== stat.size || path.mtimeNs !== stat.mtimeNs || digest(bytes) !== expected) {
+      throw new Error('Build artifact changed');
+    }
+    return bytes;
+  } finally { await handle.close(); }
+}
+
 export async function buildSupervisor(signal: AbortSignal, parent?: string,
-  onCompiling?: (pid: number, directory: string, compiler: number) => void): Promise<string> {
+  onCompiling?: (pid: number, directory: string, compiler: number, guard: number) => void): Promise<string> {
   signal.throwIfAborted();
   const { loader, options } = windowsSystem();
   const source = supervisorSource();
   const dir = join(parent ?? options.env.LOCALAPPDATA, 'eyes-build-' + randomUUID());
-  const child = spawn(loader, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', buildScript()], {
-    // libuv otherwise kills this cleanup owner along with the service. Only
-    // the compiler guard is detached. It watches EOF and the parent handle.
-    ...options, detached: true, stdio: 'pipe',
-    env: { ...options.env, EYES_SCRATCH: dir, EYES_SOURCE: source,
+  const child = spawn(loader, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', relayScript()], {
+    ...options, stdio: 'pipe',
+    env: { ...options.env, EYES_BUILD: buildScript(), EYES_SCRATCH: dir, EYES_SOURCE: source,
       EYES_SOURCE_HASH: digest(source), EYES_PARENT: String(process.pid) },
   });
   return new Promise((resolve, reject) => {
     let output = '', error = '';
+    let bytes: string | undefined;
     let force: NodeJS.Timeout | undefined;
     const abort = () => {
       if (force) return;
@@ -177,12 +230,22 @@ export async function buildSupervisor(signal: AbortSignal, parent?: string,
     signal.addEventListener('abort', abort, { once: true });
     child.stdin.on('error', abort);
     child.on('error', reject);
-    child.stdout.on('data', chunk => { output += chunk; });
+    child.stdout.on('data', async chunk => {
+      output += chunk;
+      if (!output.endsWith('\n') || force) return;
+      try {
+        const [cs, dll] = output.trim().split('.');
+        if (cs !== digest(source)) throw new Error('Unexpected source');
+        await readArtifact(join(dir, 'host.cs'), cs);
+        bytes = (await readArtifact(join(dir, 'host.dll'), dll)).toString('base64');
+        if (!force) child.stdin.end('1');
+      } catch { abort(); }
+    });
     child.stderr.on('data', chunk => {
       error += chunk;
-      const started = /compiling=(\d+);/.exec(error);
+      const started = /compiling=(\d+),(\d+);/.exec(error);
       if (child.pid && started && onCompiling) {
-        onCompiling(child.pid, dir, Number(started[1]));
+        onCompiling(child.pid, dir, Number(started[1]), Number(started[2]));
         onCompiling = undefined;
       }
     });
@@ -191,8 +254,7 @@ export async function buildSupervisor(signal: AbortSignal, parent?: string,
       clearTimeout(force);
       signal.removeEventListener('abort', abort);
       if (signal.aborted) return reject(signal.reason);
-      const [hash, bytes] = output.split('.');
-      if (code !== 0 || !bytes || digest(Buffer.from(bytes, 'base64')) !== hash) {
+      if (code !== 0 || !bytes || force) {
         const details = error.match(/CS\d{4}|[a-zA-Z]+Exception\/\d+/g);
         return reject(new Error('Windows supervisor compilation failed ' + (details?.join(' ') ?? code)));
       }
