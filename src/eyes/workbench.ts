@@ -25,7 +25,11 @@ export async function post(route: string, payload: object) {
   const response = await fetch('/api/eyes/' + route, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
   });
-  if (!response.ok) throw new Error('操作失败，请检查素材、画布版本与锁定状态');
+  if (response.status === 507 && (await response.json().catch(() => null))?.code === 'ENOSPC') {
+    throw new Error('空间不足，写入失败。请释放空间后重试。');
+  }
+  if (!response.ok) throw new Error(route === 'generation'
+    ? '当前操作不可用，请核对选区、登录、能力验证和画板版本' : '操作失败，请检查素材、画布版本与锁定状态');
   return response;
 }
 

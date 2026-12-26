@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readFile, readdir } from 'node:fs/promises';
-import { publishOnce } from './atomic-file';
+import { publishOnce, readPublished } from './atomic-file';
 import sharp from 'sharp';
 import { projectPaths, rendererFile } from '../../desktop/platform';
 import { createBlankSnapshot } from '../local-store/snapshot-store';
@@ -45,7 +45,6 @@ export async function openProject(workspace: string) {
       createdAt: now, updatedAt: now,
     },
   });
-  const saved = await publishOnce(files.snapshot, Buffer.from(JSON.stringify(initial)));
   // Publish immutable, consecutively numbered versions. Two instances racing for
   // the same slot cannot overwrite each other, even across process boundaries.
   const root = dirname(files.snapshot);
@@ -54,7 +53,10 @@ export async function openProject(workspace: string) {
   const revisionPath = (n: number) => join(root, 'board-' + String(n).padStart(10, '0') + '.json');
   const currentPath = () => revision ? revisionPath(revision) : files.snapshot;
   if (revision && basename(currentPath()) !== revisionFiles.at(-1)) throw new Error('missing version');
-  let head = revision ? await readSafe(currentPath()) : saved;
+  // A numbered head is authoritative even without a seed snapshot. Recover
+  // only our published staging peer, never arbitrary multi-link inputs.
+  let head = revision ? await readPublished(currentPath())
+    : await publishOnce(files.snapshot, Buffer.from(JSON.stringify(initial)));
   let snapshot = JSON.parse(head.toString()) as BoardSnapshot;
   if (snapshot.schemaVersion !== 1 || snapshot.project.projectId !== projectId
     || snapshot.board.projectId !== projectId || snapshot.board.boardId !== boardId
@@ -193,8 +195,8 @@ export async function openProject(workspace: string) {
         }
       }
       const bytes = Buffer.from(JSON.stringify(next));
-      if (!(await readSafe(currentPath())).equals(head) || !active()
-        || !(await publishOnce(revisionPath(revision + 1), bytes)).equals(bytes)) throw new Error('stale version');
+      if (!(await readPublished(currentPath())).equals(head) || !active()
+        || !(await publishOnce(revisionPath(revision + 1), bytes, active)).equals(bytes)) throw new Error('stale version');
       if (action.kind === 'contentLock' || 'adoption' in action) {
         past.length = future.length = 0;
       } else if (action.kind === 'undo') {

@@ -6,14 +6,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { publishExecutionEvent } from '../execution-events';
 import { createSession } from './session';
-import { readFile, readdir } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { lstat, readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
 import { emptyPluginProfileStateV1, PluginRuntimeHost } from '@retake-tools/plugin-runtime';
 import sharp from 'sharp';
 import { withSnapshotDigest } from '../../src/core/installedRuntimeRegistry';
-import { projectPaths, rendererFile } from '../../desktop/platform';
+import { rendererFile } from '../../desktop/platform';
 import { handleLocalRead, sendJson, writeNdjson } from './local-api';
 import { canvasEdit, readSafe } from './project';
 import { allowedRoute, candidateCommand, boardId, executionId, projectId, sessionHeader, staticType } from './routes';
@@ -93,10 +93,19 @@ async function futureBoard(workspace: string) {
     if (error.code !== 'ENOENT') throw error;
     return 'first';
   });
-  const { snapshot } = await projectPaths(active === 'first' ? workspace : join(workspace, 'sheet-' + active));
-  const root = dirname(snapshot);
+  // projectPaths initializes assets. Inspect an existing head first, even
+  // when a newer writer did not leave a seed snapshot or consecutive v1 files.
+  const sheet = active === 'first' ? workspace : join(workspace, 'sheet-' + active);
+  const projects = join(sheet, 'projects');
+  const root = join(projects, projectId);
+  for (const dir of new Set([workspace, sheet, projects, root])) {
+    if (!(await lstat(dir)).isDirectory()) throw new Error('unsafe workspace');
+  }
   const head = (await readdir(root)).filter(name => /^board-\d{10}\.json$/.test(name)).sort().at(-1);
-  const data = JSON.parse((await readSafe(head ? join(root, head) : snapshot)).toString());
+  const file = join(root, head ?? 'snapshot.json');
+  // The normal reader separately validates interrupted hard-link publication.
+  if ((await lstat(file)).nlink !== 1) return;
+  const data = JSON.parse((await readSafe(file)).toString());
   const version = z.int().gt(1).safeParse(data?.schemaVersion);
   if (version.success) return { readOnly: true, offline: true, schemaVersion: version.data, code: 'read_only_schema' };
 }
@@ -105,12 +114,11 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
   if (workspace !== process.env.EYES_WORKSPACE_ROOT) {
     throw new Error('Invalid service configuration');
   }
-  let future: Awaited<ReturnType<typeof futureBoard>>;
-  const library = await openLibrary(workspace, runtime).catch(async error => {
-    if (error instanceof Error && error.message === 'unsupported board') future = await futureBoard(workspace);
-    if (!future) throw error;
+  const future = await futureBoard(workspace).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
     return undefined;
   });
+  const library = future ? undefined : await openLibrary(workspace, runtime);
   // No plugin loading, external tools or model discovery during shell startup.
   const bootstrap = {
     snapshot: withSnapshotDigest({
