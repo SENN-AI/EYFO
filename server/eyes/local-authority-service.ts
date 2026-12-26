@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { createSession } from './session';
 import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
@@ -9,13 +9,6 @@ import { rendererFile } from '../../desktop/platform';
 import { handleLocalRead, sendJson, writeNdjson } from './local-api';
 import { openProject } from './project';
 import { allowedRoute, boardId, executionId, projectId, sessionHeader, staticType } from './routes';
-
-function authorized(req: IncomingMessage, secret: Buffer) {
-  const value = req.headers[sessionHeader];
-  if (typeof value !== 'string') return false;
-  const bytes = Buffer.from(value);
-  return bytes.length === secret.length && timingSafeEqual(bytes, secret);
-}
 
 function validSource(req: IncomingMessage, origin: string, document: boolean) {
   const { host, referer, origin: source } = req.headers;
@@ -41,11 +34,10 @@ async function scopedCommand(req: IncomingMessage) {
     && input.operation === 'image-check' && Object.keys(input).length === 3;
 }
 
-export async function startAuthority(workspace: string, token: string) {
-  if (!/^[a-f0-9]{64}$/.test(token) || workspace !== process.env.EYES_WORKSPACE_ROOT) {
+export async function startAuthority(workspace: string, token: string, ttlMs?: number) {
+  if (workspace !== process.env.EYES_WORKSPACE_ROOT) {
     throw new Error('Invalid service configuration');
   }
-  const secret = Buffer.from(token);
   const project = await openProject(workspace);
   // No plugin loading, external tools or model discovery during shell startup.
   const bootstrap = {
@@ -56,14 +48,15 @@ export async function startAuthority(workspace: string, token: string) {
     pluginRuntime: new PluginRuntimeHost({ installedModules: [], safeMode: true }).snapshot(),
   };
   let origin = '';
-  const streams = new Set<ServerResponse>();
+  const session = createSession(token, ttlMs);
   async function handle(req: IncomingMessage, res: ServerResponse) {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     res.setHeader('Referrer-Policy', 'same-origin');
     res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'");
-    if (!authorized(req, secret)) return sendJson(res, { error: 'Unauthorized' }, 401);
+    const credential = session.authenticate(req);
+    if (!credential) return sendJson(res, { error: 'Unauthorized' }, 401);
     const raw = req.url ?? '';
     const url = new URL(raw, origin);
     if (!validSource(req, origin, raw === '/') || url.origin !== origin
@@ -73,6 +66,7 @@ export async function startAuthority(workspace: string, token: string) {
     }
     if (req.method === 'POST') {
       if (!await scopedCommand(req)) return sendJson(res, { error: 'Forbidden' }, 403);
+      if (!credential.active()) return sendJson(res, { error: 'Unauthorized' }, 401);
       if (url.pathname === '/api/eyes/image-check') return sendJson(res, await project.checkImage());
       const image = project.image();
       res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -115,8 +109,7 @@ export async function startAuthority(workspace: string, token: string) {
       case '/executions/events': url.pathname = `/executions/${executionId}/events`; break;
     }
     if (url.pathname.endsWith('/events')) {
-      streams.add(res);
-      res.once('close', () => streams.delete(res));
+      credential.subscribe(res);
       url.searchParams.set('projectId', projectId);
       url.searchParams.set('boardId', boardId);
     }
@@ -135,10 +128,10 @@ export async function startAuthority(workspace: string, token: string) {
   if (!address || typeof address === 'string') throw new Error('No listener');
   origin = `http://127.0.0.1:${address.port}`;
   return {
-    port: address.port,
+    port: address.port, expiresAt: session.expiresAt, rotate: session.rotate,
     close(done: () => void) {
       server.close(done);
-      for (const stream of streams) stream.end();
+      session.close();
       // Bound idle keep-alives and stalled/incomplete requests during quit.
       setTimeout(() => server.closeAllConnections(), 250).unref();
     },

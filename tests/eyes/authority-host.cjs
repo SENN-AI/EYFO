@@ -3,6 +3,8 @@
 const assert = require('node:assert/strict')
 const { randomBytes, createHash } = require('node:crypto')
 const { once } = require('node:events')
+const { readFileSync, readdirSync } = require('node:fs')
+const { setTimeout: delay } = require('node:timers/promises')
 const { join } = require('node:path')
 const { request } = require('node:http')
 const { app, utilityProcess } = require('electron')
@@ -10,6 +12,8 @@ const { app, utilityProcess } = require('electron')
 async function exercise() {
   const root = app.getPath('userData')
   const token = randomBytes(32).toString('hex')
+  const nextToken = randomBytes(32).toString('hex')
+  const ttlMs = 2000
   const child = utilityProcess.fork(join(process.argv[2], 'dist-electron', 'service.cjs'), [], {
     stdio: 'pipe', cwd: root, env: { EYES_WORKSPACE_ROOT: root },
   })
@@ -18,8 +22,8 @@ async function exercise() {
   const exited = once(child, 'exit')
   try {
     const ready = once(child, 'message')
-    child.postMessage({ type: 'start', token, pid: process.pid, workspace: root })
-    const [{ type, port }] = await ready
+    child.postMessage({ type: 'start', token, ttlMs, pid: process.pid, workspace: root })
+    const [{ type, port, expiresAt }] = await ready
     assert.equal(type, 'ready')
     const origin = 'http://127.0.0.1:' + port
     const projectId = 'proj_eyes'
@@ -110,12 +114,55 @@ async function exercise() {
     await deny(403, '/api/local/snapshot?boardId=other')
     await deny(403, '/api/local/snapshot?redirect=https://other.invalid')
     await deny(403, '/api/local/agent/runtime/turn', { ...command, operation: 'generate' })
-    assert.ok(paths.every(path => !path.includes(token)))
+    // Wait on the real server deadline. Do not change the clock or replace
+    // authentication with an isolated-test code path.
+    const health = '/api/local/health'
+    assert.equal((await call(health)).status, 200)
+    await delay(Math.max(0, expiresAt - Date.now() - 450))
+    const rotation = once(child, 'message')
+    child.postMessage({ type: 'rotate', token: nextToken })
+    const [ack] = await rotation
+    assert.equal(ack.type, 'rotated')
+    assert.ok(ack.expiresAt > expiresAt && Date.now() < expiresAt)
+    assert.equal((await call(health)).status, 200)
+    headers['x-eyes-session'] = nextToken
+    assert.equal((await call(health)).status, 200)
+    await delay(Math.max(0, expiresAt - Date.now()) + 5)
+    const oldStatus = (await call(health, undefined, { 'x-eyes-session': token })).status
+    const afterExpiryMs = Date.now() - expiresAt
+    const newStatus = (await call(health)).status
+    assert.equal(oldStatus, 401)
+    assert.equal(newStatus, 200)
+    for (const [path, body] of routes.slice(4)) {
+      assert.equal((await call(path, body, { 'x-eyes-session': token })).status, 401)
+    }
+    assert.equal((await call('/api/eyes/image-check', command)).status, 200)
+    const sse = await call('/api/local/executions/events', undefined, { 'last-event-id': '2' })
+    assert.equal(sse.status, 200)
+    assert.match(sse.data.toString(), /id: 3\nevent: execution\ndata: .*execution.started/)
+    const text = await call('/api/local/agent/runtime/turn', command)
+    assert.equal(text.status, 200)
+    assert.match(text.data.toString(), /"event".*\n.*png 16×16/)
+    // Independent expiry, with no subsequent rotate message.
+    await delay(Math.max(0, ack.expiresAt - Date.now()) + 5)
+    const unattendedStatus = (await call(health)).status
+    assert.equal(unattendedStatus, 401)
+    const credentials = [token, nextToken]
+    assert.ok(paths.every(path => credentials.every(value => !path.includes(value))))
     child.postMessage({ type: 'stop' })
     assert.equal((await exited)[0], 0)
     const log = Buffer.concat(logs)
-    assert.ok(!log.includes(token) && !log.includes(root) && !log.includes('/Users/') && !log.includes('PNG'))
-    console.log(JSON.stringify({ rejected, allowed: routes.length, logBytes: log.length, ...receipt }))
+    const files = readdirSync(root, { recursive: true, withFileTypes: true })
+      .filter(entry => entry.isFile() && /(^LOG$|\.log(?:\.|$))/i.test(entry.name))
+      .map(entry => readFileSync(join(entry.parentPath, entry.name)))
+    for (const bytes of [log, ...files]) {
+      for (const value of credentials) assert.ok(!bytes.includes(value), 'credential in utility log')
+    }
+    assert.ok(!log.includes(root) && !log.includes('/Users/') && !log.includes('PNG'))
+    console.log(JSON.stringify({
+      rejected, allowed: routes.length, logBytes: log.length, logFiles: files.length,
+      ttlMs, afterExpiryMs, oldStatus, newStatus, unattendedStatus, ...receipt,
+    }))
   } finally {
     if (child.pid) child.kill()
   }

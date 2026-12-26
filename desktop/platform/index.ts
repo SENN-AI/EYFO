@@ -60,3 +60,7 @@ export function stopService(child: UtilityProcess) {
   const deadline = setTimeout(() => child.kill(), 1500);
   child.once('exit', () => clearTimeout(deadline));
 }
+
+export function hasIsolatedPath() {
+  return process.platform === 'darwin' && process.env.PATH === '/usr/bin:/bin';
+}

@@ -1,12 +1,15 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { randomBytes } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { get } from 'node:http';
+import { connectAuthority } from './session';
+import { mkdir } from 'node:fs/promises';
+import { publishOnce } from '../server/eyes/atomic-file';
 import { app, BrowserWindow, ipcMain, session, utilityProcess, type UtilityProcess } from 'electron';
-import { desktopPaths, serviceEnvironment, stopService } from './platform';
+import { desktopPaths, hasIsolatedPath, serviceEnvironment, stopService } from './platform';
 import { allowedRoute, projectId, sessionHeader } from '../server/eyes/routes';
 
 let child: UtilityProcess | undefined;
 let window: BrowserWindow | undefined;
+let stopRotation: (() => void) | undefined;
 let quitting = false;
 let failed = false;
 const selfCheck = app.commandLine.hasSwitch('eyes-self-check');
@@ -23,6 +26,7 @@ app.on('before-quit', event => {
   event.preventDefault();
   if (quitting) return;
   quitting = true;
+  stopRotation?.();
   stopService(child);
 });
 process.on('SIGTERM', () => app.quit());
@@ -30,7 +34,6 @@ process.on('SIGTERM', () => app.quit());
 async function start() {
   const paths = desktopPaths(app.getAppPath(), app.getPath('userData'));
   await mkdir(paths.workspace, { recursive: true, mode: 0o700 });
-  const token = randomBytes(32).toString('hex');
   const worker = utilityProcess.fork(paths.service, [], {
     cwd: paths.workspace, serviceName: 'EYES Local Authority', stdio: 'ignore',
     env: serviceEnvironment(paths.workspace),
@@ -41,16 +44,10 @@ async function start() {
     if (!quitting || failed || code !== 0) app.exit(1);
     else app.quit();
   });
-  const port = await new Promise<number>((resolve, reject) => {
-    const timeout = setTimeout(reject, 12000);
-    worker.once('message', data => {
-      clearTimeout(timeout);
-      if (data.type !== 'ready' || !Number.isInteger(data.port) || data.port < 1 || data.port > 65535) reject();
-      else resolve(data.port);
-    });
-    worker.postMessage({ type: 'start', pid: process.pid, token, workspace: paths.workspace });
-  });
-  if (quitting) return;
+  const authority = await connectAuthority(worker, paths.workspace, quitWithError, selfCheck);
+  stopRotation = authority.stop;
+  if (quitting) return authority.stop();
+  const { port } = authority;
   const origin = `http://127.0.0.1:${port}`;
   const home = origin + '/';
   const isolated = session.fromPartition('eyes', { cache: false });
@@ -86,7 +83,7 @@ async function start() {
   isolated.webRequest.onBeforeSendHeaders((details, respond) => {
     const url = new URL(details.url);
     const document = details.resourceType === 'mainFrame' && details.url === home;
-    if (details.url.includes(token)) leaked = true;
+    if (authority.containsToken(details.url)) leaked = true;
     if (leaked || quitting || contents.isDestroyed() || details.webContentsId !== contents.id
       || url.origin !== origin || !allowedRoute(details.method, url)
       || (details.initiatorOrigin && details.initiatorOrigin !== origin)
@@ -99,9 +96,14 @@ async function start() {
       if ((name === 'origin' && value !== origin) || (name === 'referer' && !value.startsWith(home))
         || name === sessionHeader || name === 'x-eyes-project') return respond({ cancel: true });
     }
-    headers[sessionHeader] = token;
-    headers['x-eyes-project'] = projectId;
-    respond({ requestHeaders: headers });
+    void authority.credential().then(({ token }) => {
+      if (quitting || contents.isDestroyed() || (!document && contents.getURL() !== home)) {
+        return respond({ cancel: true });
+      }
+      headers[sessionHeader] = token;
+      headers['x-eyes-project'] = projectId;
+      respond({ requestHeaders: headers });
+    }, () => respond({ cancel: true }));
   });
   isolated.webRequest.onHeadersReceived((details, respond) => {
     respond({ cancel: details.statusCode >= 300 && details.statusCode < 400 });
@@ -115,17 +117,40 @@ async function start() {
     return app.getVersion();
   });
   if (selfCheck) {
+    // Only self-check probes can deliberately replay a retired key. The
+    // destination is fixed and node:http never follows redirects.
+    function probe(token: string) {
+      return new Promise<number | undefined>((resolve, reject) => {
+        const request = get(origin + '/api/local/health', {
+          headers: { origin, [sessionHeader]: token, 'x-eyes-project': projectId },
+          agent: false, signal: AbortSignal.timeout(2000),
+        }, response => { response.resume(); resolve(response.statusCode); });
+        request.on('error', reject);
+      });
+    }
+    let rotated = false;
+    ipcMain.handleOnce('eyes:await-rotation', async event => {
+      if (!trusted(event)) return false;
+      const old = await authority.credential();
+      if (await probe(old.token) !== 200) return false;
+      await delay(Math.max(0, old.expiresAt - Date.now()) + 10);
+      const next = await authority.credential();
+      rotated = next.token !== old.token && await probe(old.token) === 401 && await probe(next.token) === 200;
+      return rotated;
+    });
     ipcMain.handleOnce('eyes:checked', async (event, result) => {
-      if (!trusted(event) || result !== true) return quitWithError();
+      if (!trusted(event) || !rotated || !Number.isSafeInteger(result) || result < 4) return quitWithError();
       // Require the bundled workbench's own startup requests as well as
       // the independent preload checks. Never persist request URLs or headers.
       for (let i = 0; i < 100 && startupReads.size; i++) await delay(50);
       if (startupReads.size || leaked) return quitWithError();
-      await writeFile(paths.report, JSON.stringify({
+      const report = Buffer.from(JSON.stringify({
+        rotated, ttlMs: authority.ttlMs, streamsReconnected: true, sseSequence: result,
         workbenchReady: true, pid: process.pid, servicePid: worker.pid, port,
         platform: process.platform, arch: process.arch, node: process.versions.node,
-        electron: process.versions.electron, isolatedPath: process.env.PATH === '/usr/bin:/bin',
-      }), { flag: 'wx', mode: 0o600 });
+        electron: process.versions.electron, isolatedPath: hasIsolatedPath(),
+      }));
+      if (!(await publishOnce(paths.report, report)).equals(report)) quitWithError();
     });
   }
   await window.loadURL(home);

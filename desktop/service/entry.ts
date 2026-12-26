@@ -19,10 +19,20 @@ parent.once('message', async ({ data }) => {
   try {
     if (data.type !== 'start' || !Number.isSafeInteger(data.pid) || data.pid < 1) process.exit(1);
     clearTimeout(startup);
-    setInterval(() => { if (!parentAlive(data.pid)) stop(); }, 200);
-    parent.on('message', ({ data }) => { if (data.type === 'stop') stop(); });
-    service = await startAuthority(data.workspace, data.token);
-    parent.postMessage({ type: 'ready', port: service.port });
+    const pid = data.pid;
+    setInterval(() => { if (!parentAlive(pid)) stop(); }, 200);
+    parent.on('message', ({ data }) => {
+      if (data.type === 'stop') return stop();
+      if (stopping || !service || data.type !== 'rotate') return;
+      try {
+        const expiresAt = service.rotate(data.token);
+        parent.postMessage({ type: 'rotated', expiresAt });
+      } catch {
+        stop();
+      }
+    });
+    service = await startAuthority(data.workspace, data.token, data.ttlMs);
+    parent.postMessage({ type: 'ready', port: service.port, expiresAt: service.expiresAt });
   } catch {
     parent.postMessage({ type: 'startup-failed' });
     process.exit(1);

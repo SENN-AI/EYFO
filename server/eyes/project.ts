@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { lstat, readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
+import { publishOnce } from './atomic-file';
 import sharp from 'sharp';
 import { projectPaths, rendererFile } from '../../desktop/platform';
 import { createBlankSnapshot } from '../local-store/snapshot-store';
@@ -10,17 +11,6 @@ import type { BoardSnapshot } from '../../src/core/types';
 
 // The M0 shell creates a blank board once. No raw snapshot PUT or mutable
 // asset names are accepted from the renderer.
-async function createOnce(file: string, data: Buffer | string) {
-  try {
-    await writeFile(file, data, { flag: 'wx', mode: 0o600 });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-  }
-  const stat = await lstat(file);
-  if (!stat.isFile() || stat.nlink !== 1) throw new Error('unsafe project file');
-  return readFile(file);
-}
-
 export async function openProject(workspace: string) {
   const files = await projectPaths(workspace);
   const now = new Date().toISOString();
@@ -31,7 +21,7 @@ export async function openProject(workspace: string) {
       createdAt: now, updatedAt: now,
     },
   });
-  const saved = await createOnce(files.snapshot, JSON.stringify(initial));
+  const saved = await publishOnce(files.snapshot, Buffer.from(JSON.stringify(initial)));
   const snapshot = JSON.parse(saved.toString()) as BoardSnapshot;
   if (snapshot.schemaVersion !== 1 || snapshot.project.projectId !== projectId
     || snapshot.board.projectId !== projectId || snapshot.board.boardId !== boardId
@@ -48,7 +38,11 @@ export async function openProject(workspace: string) {
       .composite([{ input: Buffer.from([25, 80, 210, 255]),
         raw: { width: 1, height: 1, channels: 4 }, left: 0, top: 0 }])
       .png().toBuffer();
-    const stored = await createOnce(files.preview, output);
+    const metadata = await sharp(output).metadata();
+    if (metadata.format !== 'png' || metadata.width !== 16 || metadata.height !== 16) {
+      throw new Error('invalid preview');
+    }
+    const stored = await publishOnce(files.preview, output);
     if (!stored.equals(output)) throw new Error('conflicting preview');
     const { data, info } = await sharp(stored).raw().toBuffer({ resolveWithObject: true });
     preview = stored;
