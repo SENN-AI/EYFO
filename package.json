@@ -183,6 +183,7 @@
     "eyes:t10:test": "node --import tsx --test tests/eyes/t10-a14-poster.test.mjs",
     "eyes:t11:test": "node --import tsx --test tests/eyes/t11-a15-a16-infographic.test.mjs",
     "eyes:t12:a21:test": "node --import tsx --test tests/eyes/t12-a21-wiring-recovery.test.mjs",
+    "eyes:t27:runtime:test": "node --import tsx --test tests/eyes/t27-win-runtime.test.mjs",
     "eyes:t27:test": "node --import tsx --test tests/eyes/t27-*.test.mjs"
   },
   "dependencies": {

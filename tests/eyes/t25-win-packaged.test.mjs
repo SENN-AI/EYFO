@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join, relative, resolve } from 'node:path'
 import test from 'node:test'
@@ -108,7 +108,90 @@ test('A36/A03 win32-x64 packaged image, service matrix and teardown', { timeout:
       assert.deepEqual(manifest(bundle, true), before)
     }
     console.log('Installation manifest unchanged after all three checks')
+    const fonts = join(bundle, 'resources', 'fonts')
+    const expected = {
+      'NotoSansSC-EYES.ttf': '8516a75a9d33624b3307b8a3f633ce4e3fc8a578e90a59040759cbe703e8cda1',
+      'coverage.txt': 'fec840d247c17b641217e9d9b3c61c0adc6f5eeb39c313dfb7fc67fa65b6267a',
+      'LICENSE.txt': '8eda11e8493c7e646084d9189261ff585501fccfc610395256f66b61ab4c3b45',
+    }
+    assert.deepEqual((await readdir(fonts)).sort(), Object.keys(expected).sort())
+    for (const [name, hash] of Object.entries(expected)) {
+      const file = join(fonts, name)
+      const info = await lstat(file)
+      assert.ok(info.isFile() && info.nlink === 1)
+      assert.equal(entry(file), hash, name)
+    }
+    await packagedDiscovery(root, asar)
+    assert.deepEqual(manifest(bundle, true), before)
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 })
   }
 })
+
+// Use the existing external fixture copy, never rewrite the installed ASAR.
+// A separate authority keeps cold Windows supervisor startup out of the 2 s
+// credential-rotation matrix. The clean CI image has neither CLI installed.
+async function packagedDiscovery(root, asar) {
+  const host = join(root, 'fixture')
+  const cwd = join(root, 'discovery')
+  await mkdir(cwd)
+  await writeFile(join(host, 'resources', 'app', 'index.cjs'), `
+    const { app, utilityProcess } = require('electron')
+    const { once } = require('node:events')
+    const { join } = require('node:path')
+    const { randomBytes } = require('node:crypto')
+    const { existsSync, writeFileSync } = require('node:fs')
+    const assert = require('node:assert/strict')
+    app.whenReady().then(async () => {
+      const workspace = join(app.getPath('userData'), 'workspace')
+      const child = utilityProcess.fork(join(process.env.FIXTURE_ASAR, 'dist-electron', 'service.cjs'), [], {
+        cwd: app.getPath('userData'), stdio: 'pipe',
+        env: { EYES_WORKSPACE_ROOT: workspace, SystemRoot: process.env.SystemRoot, PATH: process.env.PATH },
+      })
+      const logs = []
+      for (const stream of [child.stdout, child.stderr]) stream.on('data', data => logs.push(data))
+      const exited = once(child, 'exit')
+      try {
+        const token = randomBytes(32).toString('hex')
+        const ready = once(child, 'message')
+        child.postMessage({ type: 'start', token, pid: process.pid, workspace, ttlMs: 60000 })
+        const [{ type, port }] = await ready
+        assert.equal(type, 'ready')
+        const origin = 'http://127.0.0.1:' + port
+        const projectId = 'proj_eyes'
+        assert.equal(existsSync(join(app.getPath('userData'), 'eyes-agents')), false)
+        const response = await fetch(origin + '/api/eyes/generation', {
+          method: 'POST', signal: AbortSignal.timeout(50000),
+          headers: { origin, 'x-eyes-project': projectId, 'x-eyes-session': token, 'content-type': 'application/json' },
+          body: JSON.stringify({ projectId, boardId: 'board_eyes', operation: 'tools' }),
+        })
+        assert.equal(response.status, 200)
+        assert.deepEqual(await response.json(), { reader: [], writer: [] })
+        child.postMessage({ type: 'stop' })
+        assert.equal((await exited)[0], 0)
+        assert.ok(!Buffer.concat(logs).includes(token))
+        writeFileSync('discovery.ok', 'empty', { flag: 'wx' })
+      } finally { if (child.pid) child.kill() }
+    }).then(() => app.quit(), () => app.exit(1))
+  `)
+  const result = spawnSync(join(host, 'EYES.exe'), ['--user-data-dir=' + cwd], {
+    cwd, timeout: 65000, env: { ...isolated(cwd), FIXTURE_ASAR: asar },
+  })
+  if (result.error) throw result.error
+  assert.equal(result.status, 0, 'packaged tools discovery failed')
+  assert.equal(await readFile(join(cwd, 'discovery.ok'), 'utf8'), 'empty')
+
+  // An empty HTTP fallback cannot produce both fresh, unverified observations.
+  const agents = join(cwd, 'eyes-agents')
+  const names = await readdir(agents)
+  assert.ok(!names.includes('receipts.v1.jsonl') && !names.some(name => name.endsWith('.claim') || name.startsWith('turn-')))
+  const generations = new Set()
+  for (const name of ['codex', 'agy']) {
+    const file = createHash('sha256').update(name).digest('hex') + '.json'
+    const cache = JSON.parse(await readFile(join(agents, file), 'utf8'))
+    assert.match(cache.generation, /^[0-9a-f-]{36}$/)
+    assert.deepEqual(cache, { schemaVersion: 1, generation: cache.generation, identity: null, profiles: {} })
+    generations.add(cache.generation)
+  }
+  assert.equal(generations.size, 2)
+}

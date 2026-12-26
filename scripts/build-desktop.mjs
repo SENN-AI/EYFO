@@ -12,5 +12,6 @@ await build({
   target: 'node24',
   format: 'cjs',
   bundle: true,
+  define: { 'import.meta.dirname': '__dirname' },
   external: ['electron', 'sharp'],
 })
