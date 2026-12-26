@@ -64,3 +64,6 @@ export function stopService(child: UtilityProcess) {
 export function hasIsolatedPath() {
   return process.platform === 'darwin' && process.env.PATH === '/usr/bin:/bin';
 }
+
+export * from './cli';
+export * from './process';
