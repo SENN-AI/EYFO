@@ -2441,6 +2441,40 @@ for (const [label, uri] of [
   }
 }
 
+for (const [type, encode] of [
+  ['json', source => JSON.stringify({ source })],
+  ['xml ', source => '<root>' + source + '</root>'],
+]) {
+  const verify = source => verifyCandidatePng(decoratedPng('caBX', Buffer.from(encode(source)), type, true))
+
+  test('URI | adjacent quoted links cannot hide credentials in the second URL in ' + type.trim(), async () => {
+    await assert.rejects(verify("来源 'https://example.org/a'、'https://user:demo@example.org/b'"), { code: 'private_data' })
+  })
+
+  test('URI | bare public host followed by Chinese prose is allowed in ' + type.trim(), async () => {
+    await verify('https://example.org 是公开来源')
+  })
+
+  test('URI | each scheme starts a new check even without spaces in ' + type.trim(), async () => {
+    for (const source of [
+      'https://example.org/aHTTPS://user:demo@example.org/b',
+      "来源（https://example.org/a），‘http://o'neil:demo@example.org/b’",
+      "来源 'https://example.org/a'、'https://example.org/O'Neil?%61pi_key=hidden'",
+      '来源 https://example.org/home/creator、/Users/alice/private.png',
+    ]) await assert.rejects(verify(source), { code: 'private_data' })
+    await verify("来源 'https://example.org/a'、'https://example.org/O'Neil?role=creator'。")
+    await verify('来源（https://example.org/home/creator），「https://example.org/Users/creator」。')
+  })
+
+  test('URI | ambiguous punctuation inside a link cannot mask private data in ' + type.trim(), async () => {
+    for (const source of [
+      '来源 https://o,neil:demo@example.org/b 仅作示例',
+      '来源 https://example.org/a(b)?%61pi_key=hidden 仅作示例',
+    ]) await assert.rejects(verify(source), { code: 'private_data' })
+    await verify('来源 https://example.org/a(b)?role=creator 仅作示例')
+  })
+}
+
 test('XML | public URL paths do not exempt credentials, secrets, query fields or adjacent local paths', async () => {
   for (const source of [
     'file:///home/example', 'https://user:pass@example.org/creator', 'http://alice@example.org/path',

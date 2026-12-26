@@ -172,18 +172,33 @@ function checkWebUri(raw: string) {
     }
     const fragment = decodeURIComponent(url.hash.slice(1));
     check(!privatePath.test(fragment) && !absolutePath.test(fragment), 'private_data');
-    return ' ';
   } catch { throw new PortableError('private_data'); }
+}
+
+function checkWebLinks(text: string, structured: boolean) {
+  // A second authority must never be parsed as part of the first URL's path.
+  const parts = text.split(/(?=https?:\/\/)/i);
+  if (structured && parts.length === 1 && /^https?:\/\/\S+$/i.test(text)) checkWebUri(text);
+  return parts.map(part => {
+    const token = part.match(/^https?:\/\/[^\s<>"\\\x00-\x1f]+/i)?.[0];
+    if (!token) return part;
+    const boundary = token.search(/[“”‘’「」『』《》【】、。,()]/);
+    // Commas and parentheses can also occur inside userinfo or paths. Check
+    // the wider interpretation if splitting could hide credentials or a query.
+    if (boundary >= 0 && /[@?&%]/.test(token.slice(boundary))) checkWebUri(token);
+    let end = boundary < 0 ? token.length : boundary;
+    // Keep internal apostrophes and leave all surrounding prose for path checks.
+    while (end > 0 && /['.!?;:]/.test(token[end - 1])) end--;
+    checkWebUri(token.slice(0, end));
+    return ' ' + part.slice(end);
+  }).join('');
 }
 
 // Provenance may contain public URIs and self#jumbf links. Apply the project
 // secret rules without treating those links as local paths or canvas copy.
 function scanC2paText(value: string, structured = true) {
   const text = value.normalize('NFKC').replace(/\\\//g, '/');
-  // Parse decoded fields intact before extracting links from prose. Apostrophes
-  // are valid inside a URL, including in userinfo and before a query string.
-  if (structured && /^\s*https?:\/\//i.test(text)) checkWebUri(text.trim());
-  const outside = text.replace(/https?:\/\/[^\s<>"\\\x00-\x1f]+/gi, checkWebUri);
+  const outside = checkWebLinks(text, structured);
   check(!secret.test(text) && !privatePath.test(outside) && !(structured && absolutePath.test(outside)), 'private_data');
   for (const [, key] of text.matchAll(/\b([\w.-]{1,128})["']?\s*[:=]/g)) {
     checkC2paKey(key);
