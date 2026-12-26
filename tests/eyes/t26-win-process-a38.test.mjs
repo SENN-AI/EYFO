@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { fork, spawn } from 'node:child_process'
+import { channel } from 'node:diagnostics_channel'
 import { once } from 'node:events'
 import { mkdir, readFile, rename } from 'node:fs/promises'
 import { createServer } from 'node:net'
@@ -195,4 +196,45 @@ test('A37 running supervisor pins the installation directory against rename', as
   assert.equal(await task.done, 'canceled')
   await until(performance.now(), 5000, () => dead([task.pgid, ...ids]))
   await rename(bin, moved)
+})
+
+test('A38 failed kill retains the live supervisor and task ID past deadline until confirmed close', { timeout: 30000 }, async t => {
+  const { root, project, owner, exe, other, stop } = await fixture(t)
+  let supervisor
+  try {
+    const entry = await windowsCliResolver.resolve('agy', [project], exe)
+    const launch = taskLaunch(root, 'retained', child)
+    const created = channel('child_process')
+    const capture = message => { supervisor = message.process }
+    created.subscribe(capture)
+    let task
+    try { task = entry.start(owner, 'retained', launch) }
+    finally { created.unsubscribe(capture) }
+    assert.equal(supervisor.pid, task.pgid)
+    const ids = await tree(root, 'retained')
+    // Fault only this real supervisor's first kill. The OS call throws synchronously.
+    const kill = supervisor.kill.bind(supervisor)
+    let attempts = 0
+    supervisor.kill = signal => kill(++attempts === 1 ? 'INVALID_SIGNAL' : signal)
+    let settled = false
+    const canceled = owner.cancel('retained')
+    task.done.then(() => { settled = true })
+    await delay(2200)
+    assert.equal(attempts, 1)
+    assert.ok([task.pgid, ...ids, other.pid].every(processExists))
+    assert.equal(settled, false)
+    assert.throws(() => entry.start(owner, 'retained', launch), /Invalid managed launch/)
+    const start = performance.now()
+    await Promise.all([canceled, owner.close()])
+    assert.equal(attempts, 2)
+    assert.equal(await task.done, 'failed')
+    await until(start, 5000, () => dead([task.pgid, ...ids]))
+    assert.ok(processExists(other.pid))
+  } finally {
+    if (supervisor) {
+      delete supervisor.kill
+      supervisor.kill('SIGKILL')
+    }
+    await stop()
+  }
 })
