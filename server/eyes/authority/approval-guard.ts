@@ -8,7 +8,7 @@ export const slots = z.array(id).min(1).max(3).refine(values => new Set(values).
 const label = z.string().min(1).max(256).refine(s => s === s.trim() && !/[\x00-\x1f]/.test(s));
 export const execution = target.extend({
   requestId: id, slots, group, inputHash: hash, rulesVersion: id, executionVersion: id,
-  recipient: label, tool: label, identity: label, mode: z.enum(['managed', 'external']),
+  recipient: label, tool: label, identity: label, generation: id, mode: z.enum(['managed', 'external']),
   cost: z.union([z.literal('unknown'), z.strictObject({ tier: label, amount: z.number().nonnegative(), unit: label })]),
 });
 export type Execution = z.infer<typeof execution>;
@@ -29,7 +29,7 @@ export function prepare(input: Submission) {
   const { diff, model, tier, final, transparent } = preflight({
     ...input.plan, referenceCount: images.filter(i => i.role === 'reference').length,
     mask: images.some(i => i.role === 'mask'),
-  }, input.evidence, input.confirmedDiff);
+  }, input.evidence, run, input.confirmedDiff);
   const scope = { ...run, count: run.slots.length, model, tier, transparent, diff,
     references: images.map(({ id, role, bytes }) => ({ id, role, sha256: digest(bytes) })) };
   return { scope, fingerprint: digest(JSON.stringify(scope)), images, prompt: final };

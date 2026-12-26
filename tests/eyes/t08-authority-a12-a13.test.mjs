@@ -52,9 +52,9 @@ test('A12 manual diff binds all locked items, exact confirmation, no implicit ca
   run.plan.locks = [];
   run.plan.transparent = true;
   run.images.push({ ...run.images[0], id: 'ref2' }, { ...run.images[0], role: 'mask', id: 'mask' });
-  for (const key of Object.keys(run.evidence)) {
+  for (const key of Object.keys(run.evidence.capabilities)) {
     for (const status of ['unsupported', 'pending_verification', undefined]) {
-      const bad = { ...run, evidence: { ...run.evidence, [key]: status } };
+      const bad = { ...run, evidence: { ...run.evidence, capabilities: { ...run.evidence.capabilities, [key]: status } } };
       assert.throws(() => prepare(bad), e => e.code === 'unsupported' && e.items.join() === key && /更换/.test(e.message));
     }
   }
@@ -84,6 +84,9 @@ test('A13 each scope change invalidates prior approval, declining incurs zero ou
     const run = submission();
     const guard = approve(run);
     change(run);
+    // Even fresh verification for a new tool/account cannot transfer approval.
+    run.evidence.tool = run.execution.tool;
+    run.evidence.identity = run.execution.identity;
     const provider = { ...run.execution, async submit() { calls.outbound++; calls.paid++; },
       async lookup() { calls.outbound++; } };
     await assert.rejects(ledger.submit(run, guard, provider), { code: 'approval_required' });
@@ -114,4 +117,20 @@ test('A13 each scope change invalidates prior approval, declining incurs zero ou
     run.execution.slots = slots;
     assert.throws(() => guard.preview(run), { code: 'invalid_input' });
   }
+});
+
+test('A12 verification cannot cross tools, accounts, models or capability generations', () => {
+  for (const patch of [{ tool: 'other' }, { identity: 'other' }, { generation: 'rev2' }, { model: 'other' }]) {
+    const run = submission();
+    const guard = approve(run);
+    if (patch.model) run.plan.model = patch.model;
+    else Object.assign(run.execution, patch);
+    assert.throws(() => prepare(run), { code: 'unsupported' });
+    Object.assign(run.evidence, patch);
+    assert.throws(() => guard.consume(run), { code: 'approval_required' });
+    assert.equal(prepare(run).scope.model, run.plan.model);
+  }
+  const run = submission();
+  delete run.evidence.generation;
+  assert.throws(() => prepare(run), { code: 'unsupported' });
 });

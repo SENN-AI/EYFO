@@ -64,6 +64,16 @@ export class TamperRecovery {
     return { ...this.compare(), sha256 };
   }
 
+  // Check the private, decoded bytes again at admission and adoption. A
+  // detached manual copy or an object that merely claims to be clean is insufficient.
+  static assertClean(recovery: TamperRecovery, sha256: string) {
+    if (!(recovery && #images in recovery) || !recovery.#images.has(sha256)) {
+      throw new AuthorityError('invalid_artifact', '此请求没有已核验的图片');
+    }
+    TamperRecovery.prototype.compare.call(recovery);
+    if (recovery.#reasons.size) throw new AuthorityError('paused', '产物已隔离，请手工比较');
+  }
+
   // No API receives a destination filename or can replace an official pointer.
   // A manual save from quarantine remains explicitly marked for inspection.
   candidate(sha256: string, manual = false) {

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { digest } from '../agents/store';
-import { execution, type Execution } from './approval-guard';
+import { execution, prepare, type Execution, type Submission } from './approval-guard';
+import { BillingLedger } from './billing-ledger';
 import { AuthorityError, guardCommand, id, parse, target, type Group, type Principal, type Target } from './command-guard';
 
 const source = target.extend({
@@ -10,7 +11,7 @@ const source = target.extend({
 });
 type Source = z.infer<typeof source>;
 type Node = Source & { x: number; y: number; revisions: Record<Group | 'position', number> };
-type Run = { config: Execution; dependencies: Group[]; canceled: boolean };
+type Run = { config: Execution; fingerprint: string; dependencies: Group[]; canceled: boolean };
 type Candidate = Target & {
   candidateId: string; requestId: string; slot: string; sha256: string; group: Group;
   location: 'candidate' | 'unarchived'; status: 'awaiting_adoption' | 'retained' | 'adopted';
@@ -30,6 +31,10 @@ export class ConcurrencyEngine {
   #deleted = new Set<string>();
   #runs = new Map<string, Run>();
   #candidates = new Map<string, Candidate>();
+
+  readonly #ledger: BillingLedger;
+
+  constructor(ledger: BillingLedger) { this.#ledger = ledger; }
 
   register(raw: Source) {
     const node = parse(source, raw);
@@ -56,6 +61,7 @@ export class ConcurrencyEngine {
       Object.assign(n, next);
       n.revisions.typography++;
       n.revisions.background++;
+      this.#invalidate(n);
     }
   }
 
@@ -65,15 +71,16 @@ export class ConcurrencyEngine {
     return node;
   }
 
-  begin(raw: Execution, linked = false) {
-    const config = parse(execution, raw);
+  begin(input: Submission, linked = false) {
+    const config = parse(execution, input.execution);
+    const { fingerprint } = prepare({ ...input, execution: config });
     const node = this.#node(config);
     const dependencies: Group[] = linked ? ['typography', 'background'] : [config.group];
     if (this.#runs.has(config.requestId)) throw new AuthorityError('request_conflict', '请求号已分配');
     if (config.rulesVersion !== node.rulesVersion || config.inputHash !== version(node, dependencies)) {
       throw new AuthorityError('stale_version', '请按最新输入和规则重新准备');
     }
-    this.#runs.set(config.requestId, { config, dependencies, canceled: false });
+    this.#runs.set(config.requestId, { config, fingerprint, dependencies, canceled: false });
     return structuredClone(config);
   }
 
@@ -86,10 +93,45 @@ export class ConcurrencyEngine {
     }
   }
 
-  candidates() { return structuredClone([...this.#candidates.values()]); }
+  #matches(run: Run) {
+    const node = this.#nodes.get(key(run.config));
+    return !run.canceled && !!node && !node.inheritedLock && !node.locks[run.config.group]
+      && version(node, run.dependencies) === run.config.inputHash;
+  }
 
-  // Construct only after validating the receipt and publishing the immutable asset.
-  // The callback is bound to a single run and slot, even across board switches.
+  #invalidate(n: Node) {
+    for (const c of this.#candidates.values()) {
+      if (c.status === 'awaiting_adoption' && key(c) === key(n) && !this.#matches(this.#runs.get(c.requestId)!)) {
+        c.status = 'retained';
+      }
+    }
+  }
+
+  // Admission is one-way. A stale, canceled or quarantined result can never
+  // return to awaiting_adoption by replaying the same callback.
+  #verify(c: Candidate) {
+    const run = this.#runs.get(c.requestId)!;
+    try {
+      const receipt = BillingLedger.verifyCandidate(this.#ledger, c.requestId, run.fingerprint, c.slot, c.sha256);
+      if (receipt.canceled || !this.#matches(run)) c.status = 'retained';
+    } catch (error) {
+      c.status = 'retained';
+      throw error;
+    }
+  }
+
+  candidates() {
+    for (const c of this.#candidates.values()) {
+      if (c.status !== 'awaiting_adoption') continue;
+      try { this.#verify(c); }
+      catch (error) {
+        // Preserve the inspection list when an asset has entered quarantine.
+        if (!(error instanceof AuthorityError) || error.code !== 'paused') throw error;
+      }
+    }
+    return structuredClone([...this.#candidates.values()]);
+  }
+
   receiver(requestId: string, slot: string, channel: 'ui' | 'cli' | 'mcp') {
     const run = this.#runs.get(requestId);
     if (!run?.config.slots.includes(slot)) throw new AuthorityError('forbidden', '未分配的候选槽');
@@ -100,13 +142,13 @@ export class ConcurrencyEngine {
         { ...t, kind: 'submit_candidate', requestId, slot, sha256 }, { ...t, version: '', locked: true });
       const candidateId = fingerprint([requestId, slot, sha256]);
       const existing = this.#candidates.get(candidateId);
-      if (existing) return structuredClone(existing);
-      const node = this.#nodes.get(key(t));
-      const extra = [...this.#candidates.values()].some(c => c.requestId === requestId && c.slot === slot);
-      const retained = extra || !node || run.canceled || node.locks[group] || node.inheritedLock
-        || version(node, run.dependencies) !== run.config.inputHash;
+      if (existing) {
+        if (existing.status === 'awaiting_adoption') this.#verify(existing);
+        return structuredClone(existing);
+      }
       const record: Candidate = { ...t, candidateId, requestId, slot, sha256, group,
-        location: node ? 'candidate' : 'unarchived', status: retained ? 'retained' : 'awaiting_adoption' };
+        location: this.#nodes.has(key(t)) ? 'candidate' : 'unarchived', status: 'awaiting_adoption' };
+      this.#verify(record);
       this.#candidates.set(candidateId, record);
       return structuredClone(record);
     };
@@ -150,9 +192,8 @@ export class ConcurrencyEngine {
         if (!c || key(c) !== key(n) || c.group !== action.group) {
           throw new AuthorityError('wrong_scope', '候选与目标不符');
         }
-        const run = this.#runs.get(c.requestId)!;
-        if (c.status !== 'awaiting_adoption' || run.canceled || version(n, run.dependencies) !== run.config.inputHash) {
-          if (c.status !== 'adopted') c.status = 'retained';
+        if (c.status === 'awaiting_adoption') this.#verify(c);
+        if (c.status !== 'awaiting_adoption') {
           throw new AuthorityError('stale_version', '无法采纳，已保留候选供比较');
         }
         n[action.group] = c.sha256;
@@ -161,6 +202,7 @@ export class ConcurrencyEngine {
         break;
       }
     }
+    if (action.kind !== 'move') this.#invalidate(n);
     return this.read(n);
   }
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { Worker } from 'node:worker_threads';
 import { join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
@@ -227,15 +228,15 @@ test('A12/A13 revoked evidence or changed provider cannot reuse authorization', 
   const run = submission();
   const fake = fakeBilling('duplicate', open);
   const guard = approve(run);
-  run.evidence.raster = 'pending_verification';
+  run.evidence.capabilities.raster = 'pending_verification';
   await assert.rejects(ledger.submit(run, guard, fake.provider), { code: 'unsupported' });
-  run.evidence.raster = 'verified';
+  run.evidence.capabilities.raster = 'verified';
   await assert.rejects(ledger.submit(run, guard, fake.provider), { code: 'approval_required' });
-  for (const patch of [{ identity: 'different' }, { mode: 'external' }, { recipient: 'other' }]) {
+  for (const patch of [{ generation: 'rev2' }, { identity: 'different' }, { mode: 'external' }, { recipient: 'other' }]) {
     await assert.rejects(ledger.submit(run, approve(run), { ...fake.provider, ...patch }), { code: 'request_conflict' });
   }
   const result = await ledger.submit(run, approve(run), fake.provider, {
-    beforeSubmit() { run.evidence.raster = 'unsupported'; },
+    beforeSubmit() { run.evidence.capabilities.raster = 'unsupported'; },
   });
   assert.equal(result.status, 'pre_submit_failed');
   assert.deepEqual(fake.counts, { submitted: 0, charged: 0, lookup: 0 });
@@ -243,7 +244,7 @@ test('A12/A13 revoked evidence or changed provider cannot reuse authorization', 
 
 test('A13 → A20 → A19 → A18 approved external receipt, verified asset and explicit adoption are separate', async t => {
   const { ledger } = fixture(t);
-  const engine = new ConcurrencyEngine();
+  const engine = new ConcurrencyEngine(ledger);
   engine.register({ ...target, typography: '文案', background: '原图', rulesVersion: 'rules-1',
     locks: { typography: false, background: false, position: false }, inheritedLock: false });
   const source = () => Buffer.from(engine.read(target).background);
@@ -262,7 +263,7 @@ test('A13 → A20 → A19 → A18 approved external receipt, verified asset and 
   };
   const status = await ledger.submit(run, approve(run), provider, {
     external: { recovery, sensitive: false, isolationVerified: false, acknowledge: () => true },
-    beforeSubmit() { engine.begin(run.execution); },
+    beforeSubmit() { engine.begin(run); },
   });
   assert.equal(status.status, 'completed');
   assert.equal(engine.candidates().length, 0);
@@ -277,4 +278,84 @@ test('A13 → A20 → A19 → A18 approved external receipt, verified asset and 
     { code: 'forbidden' });
   assert.equal(engine.read(target).background, '原图');
   assert.equal(engine.write({ ...target, actor: 'human', channel: 'ui' }, cmd).background, sha(bytes));
+});
+
+test('A20 simultaneous independent workers race for a single durable submission fence', async t => {
+  const { user, project, open } = fixture(t);
+  const barrier = new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT);
+  const workers = [];
+  function contender() {
+    const worker = new Worker(new URL('./t08-ledger-race.mjs', import.meta.url), {
+      workerData: { user, project, barrier },
+    });
+    workers.push(worker);
+    return new Promise((resolve, reject) => {
+      let outcome;
+      worker.once('message', value => { outcome = value; });
+      worker.once('error', reject);
+      worker.once('exit', code => code === 0 ? resolve(outcome) : reject(new Error('worker exit ' + code)));
+    });
+  }
+  try {
+    const outcomes = await Promise.all([contender(), contender()]);
+    assert.ok(outcomes.includes('completed'));
+    assert.ok(outcomes.every(v => ['completed', 'pending_verification', 'storage_failure'].includes(v)));
+    assert.deepEqual([...new Int32Array(barrier)], [2, 1]);
+    assert.equal(open().inspect('r1').status, 'completed');
+    assert.equal(open().inspect('r1').results.length, 1);
+    assert.equal(readdirSync(join(user, 'eyes-billing-v1')).length, 3);
+    console.log('A20 race', { outcomes, submissions: new Int32Array(barrier)[1] });
+  } finally {
+    await Promise.all(workers.map(w => w.terminate()));
+  }
+});
+
+test('A20 missing event zero, one or both cannot hide a higher receipt or allow any side effect', async t => {
+  for (const missing of [[0], [1], [0, 1]]) {
+    const { user, open, ledger } = fixture(t);
+    const input = submission();
+    const fake = fakeBilling('duplicate', open);
+    const dir = join(user, 'eyes-billing-v1');
+    const file = index => join(dir, sha('r1') + '.' + index + '.json');
+    await ledger.submit(input, approve(input), fake.provider);
+    assert.equal(JSON.parse(readFileSync(file(2))).event.kind, 'receipt');
+    for (const i of missing) unlinkSync(file(i));
+    const remaining = readdirSync(dir);
+    for (const current of [ledger, open()]) {
+      assert.throws(() => current.inspect('r1'), { code: 'storage_failure' });
+      assert.throws(() => current.cancel('r1'), { code: 'storage_failure' });
+      assert.throws(() => current.complete('r1', fake.receipt()), { code: 'storage_failure' });
+      await assert.rejects(current.reconcile('r1', fake.provider), { code: 'storage_failure' });
+      await assert.rejects(current.submit(input, approve(input), fake.provider), { code: 'storage_failure' });
+      assert.deepEqual(readdirSync(dir), remaining);
+      assert.deepEqual(fake.counts, { submitted: 1, charged: 1, lookup: 0 });
+    }
+  }
+});
+
+test('A18 rechecks the durable receipt at adoption even after successful candidate admission', async t => {
+  const { user, ledger } = fixture(t);
+  const engine = new ConcurrencyEngine(ledger);
+  engine.register({ ...target, typography: '文案', background: '原图', rulesVersion: 'rules-1',
+    locks: { typography: false, background: false, position: false }, inheritedLock: false });
+  const input = submission();
+  input.execution.inputHash = engine.read(target).versions.background;
+  engine.begin(input);
+  const bytes = await sharp({ create: { width: 2, height: 2, channels: 3, background: '#8800cc' } }).png().toBuffer();
+  const sha256 = sha(bytes);
+  const baseline = sha('source');
+  const recovery = new TamperRecovery(Buffer.from('source'), baseline, () => Buffer.from('source'));
+  await ledger.submit(input, approve(input), {
+    ...providerId, mode: 'managed',
+    async submit() { return { requestId: 'r1', results: [{ slot: 'a', status: 'success', sha256 }] }; },
+  }, { recovery });
+  await recovery.inspect({ bytes, sha256, baseline });
+  const receive = engine.receiver('r1', 'a', 'cli');
+  const c = receive(sha256);
+  assert.equal(c.status, 'awaiting_adoption');
+  unlinkSync(join(user, 'eyes-billing-v1', sha('r1') + '.1.json'));
+  const cmd = { ...target, kind: 'adopt', candidateId: c.candidateId, expected: input.execution.inputHash, group: c.group };
+  assert.throws(() => engine.write({ ...target, actor: 'human', channel: 'ui' }, cmd), { code: 'storage_failure' });
+  assert.equal(receive(sha256).status, 'retained');
+  assert.equal(engine.read(target).background, '原图');
 });

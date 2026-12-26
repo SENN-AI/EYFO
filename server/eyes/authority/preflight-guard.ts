@@ -11,7 +11,12 @@ const plan = z.strictObject({
   model: label, tier: label,
 });
 export type Plan = z.infer<typeof plan>;
-type Evidence = Capabilities & { reference?: 'verified' | 'unsupported' | 'pending_verification' };
+const profile = z.object({ tool: label, identity: label, generation: id });
+type Profile = z.infer<typeof profile>;
+type Evidence = Profile & {
+  model: string;
+  capabilities: Capabilities & { reference?: 'verified' | 'unsupported' | 'pending_verification' };
+};
 
 const features = {
   raster: '真实生图', reference: '参考图', multiRef: '多参考图', mask: '蒙版编辑', transparent: '透明背景',
@@ -19,9 +24,14 @@ const features = {
 
 // Free text cannot prove that a lock is preserved. Surface every affected constraint
 // on manual changes. Confirmation is bound to this exact diff and lock snapshot.
-export function preflight(raw: Plan, evidence: Evidence, confirmedDiff?: string) {
+export function preflight(raw: Plan, evidence: Evidence, current: Profile, confirmedDiff?: string) {
   const input = parse(plan, raw);
-  const diff = digest(JSON.stringify(input));
+  const expected = parse(profile, current);
+  if (!evidence || evidence.identity !== expected.identity || evidence.tool !== expected.tool
+    || evidence.generation !== expected.generation || evidence.model !== input.model || !evidence.capabilities) {
+    throw new AuthorityError('unsupported', '执行器身份、目标模型或能力代次已变化，请重新验证');
+  }
+  const diff = digest(JSON.stringify([input, expected]));
   if (input.original !== input.final && input.locks.length && confirmedDiff !== diff) {
     const items = input.locks.map(lock => lock.kind + '/' + lock.id + ' ' + lock.constraint);
     throw new PromptConflict(diff, items);
@@ -31,7 +41,7 @@ export function preflight(raw: Plan, evidence: Evidence, confirmedDiff?: string)
   if (input.referenceCount > 1) required.push('multiRef');
   if (input.mask) required.push('mask');
   if (input.transparent) required.push('transparent');
-  const missing = required.filter(key => !Object.hasOwn(evidence, key) || evidence[key] !== 'verified');
+  const missing = required.filter(key => !Object.hasOwn(evidence.capabilities, key) || evidence.capabilities[key] !== 'verified');
   if (missing.length) {
     throw new AuthorityError('unsupported', '请验证或更换支持以下能力的执行器：' +
       missing.map(key => features[key]).join('、'), missing);

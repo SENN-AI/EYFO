@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { rejectProject } from '../../../desktop/platform/cli';
 import { digest } from '../agents/store';
 import { AuthorityError, hash, id, parse } from './command-guard';
 import { ApprovalGuard, prepare, slots, type Prepared, type Submission } from './approval-guard';
-import type { TamperRecovery } from './tamper-recovery';
+import { TamperRecovery } from './tamper-recovery';
 
 const outcome = z.discriminatedUnion('status', [
   z.strictObject({ slot: id, status: z.literal('success'), sha256: hash }),
@@ -32,7 +32,7 @@ type State = {
   stage: 'intent' | 'pre_submit_failed' | 'submitted' | 'pending_verification';
 };
 interface Provider {
-  recipient: string; tool: string; identity: string; mode: 'external' | 'managed';
+  recipient: string; tool: string; identity: string; generation: string; mode: 'external' | 'managed';
   submit(input: Prepared): Promise<Receipt | undefined>;
   lookup(requestId: string): Promise<Receipt | undefined>;
 }
@@ -96,6 +96,11 @@ export class BillingLedger {
   readonly #root: string;
 
   readonly #timeoutMs: number;
+  // Live evidence is issued only by the adapter return path. Serialized
+  // summaries and caller-supplied completion objects cannot mint admission.
+  readonly #proofs = new Map<string, {
+    fingerprint: string; recovery: TamperRecovery; provider: Provider; successes: Map<string, string>;
+  }>();
 
   constructor(userData: string, projects: readonly string[], timeoutMs = 120_000) {
     this.#timeoutMs = parse(z.int().positive().max(2_147_483_647), timeoutMs);
@@ -120,10 +125,14 @@ export class BillingLedger {
     let index = 0;
     try {
       this.#checkRoot();
-      for (;; index++) {
+      // A missing prefix or interior event cannot make a spent request look
+      // new. Require exactly the canonical sequence, including on every append.
+      const prefix = digest(requestId) + '.';
+      const files = new Set(readdirSync(this.#root).filter(name => name.toLowerCase().startsWith(prefix)));
+      for (; index < files.size; index++) {
+        if (!files.has(prefix + index + '.json')) throw storage();
         const path = this.#file(requestId, index);
-        const stat = lstatSync(path, { throwIfNoEntry: false });
-        if (!stat) break;
+        const stat = lstatSync(path);
         if (!stat.isFile() || stat.nlink !== 1 || stat.size > 16384) throw storage();
         const { event } = entry.parse(JSON.parse(readFileSync(path, 'utf8')));
         state = apply(state, event);
@@ -162,10 +171,40 @@ export class BillingLedger {
 
   inspect(requestId: string) { return view(this.#require(requestId)); }
   cancel(requestId: string) { return view(this.#append(requestId, { kind: 'canceled' }).state); }
+  // Public replays can only confirm outcomes already on file. A new result
+  // must come from the bound submit/lookup operation, never a raw callback.
   complete(requestId: string, raw: Receipt) {
     const result = parse(receipt, raw);
     if (result.requestId !== requestId) throw conflict();
-    return view(this.#append(requestId, { kind: 'receipt', ...result }).state);
+    const state = this.#require(requestId);
+    const before = state.results.length;
+    apply(state, { kind: 'receipt', ...result });
+    if (state.results.length !== before) throw conflict();
+    return view(state);
+  }
+
+  #record(requestId: string, raw: Receipt) {
+    const result = parse(receipt, raw);
+    if (result.requestId !== requestId) throw conflict();
+    const { state } = this.#append(requestId, { kind: 'receipt', ...result });
+    const proof = this.#proofs.get(requestId);
+    if (proof && state.intent.fingerprint === proof.fingerprint) {
+      for (const r of result.results) if (r.status === 'success') proof.successes.set(r.slot, r.sha256);
+    }
+    return view(state);
+  }
+
+  static verifyCandidate(ledger: BillingLedger, requestId: string, fingerprint: string, slot: string, sha256: string) {
+    if (!ledger || !(#proofs in ledger)) throw conflict();
+    const proof = ledger.#proofs.get(requestId);
+    if (!proof || proof.fingerprint !== fingerprint || proof.successes.get(slot) !== sha256) throw conflict();
+    TamperRecovery.assertClean(proof.recovery, sha256);
+    const state = ledger.#require(requestId);
+    const result = state.results.find(r => r.slot === slot);
+    if (state.intent.fingerprint !== fingerprint || result?.status !== 'success' || result.sha256 !== sha256) {
+      throw conflict();
+    }
+    return { canceled: state.canceled };
   }
 
   // Stop waiting, not receiving. A late success is still appended by the
@@ -179,7 +218,7 @@ export class BillingLedger {
       let answer;
       try { answer = await send(); }
       catch { return undefined; } // The service may have charged before disconnecting.
-      return answer ? this.complete(requestId, answer) : undefined;
+      return answer ? this.#record(requestId, answer) : undefined;
     };
     try { return await Promise.race([receive(), timeout]); }
     finally { clearTimeout(timer); }
@@ -187,7 +226,8 @@ export class BillingLedger {
 
   async reconcile(requestId: string, provider: Pick<Provider, 'mode' | 'lookup' | 'recipient' | 'tool' | 'identity'>) {
     const state = this.#require(requestId);
-    if (state.intent.providerHash !== providerKey(provider)) throw conflict();
+    const proof = this.#proofs.get(requestId);
+    if (state.intent.providerHash !== providerKey(provider) || (proof && proof.provider !== provider)) throw conflict();
     if (state.intent.mode === 'external' || state.stage === 'pre_submit_failed' || state.stage === 'intent'
       || state.results.length === state.intent.slots.length) return view(state);
     const answer = await this.#wait(requestId, () => provider.lookup(requestId));
@@ -209,7 +249,7 @@ export class BillingLedger {
   }
 
   async submit(input: Submission, guard: ApprovalGuard, provider: Provider,
-    options: { external?: External; beforeSubmit?: () => undefined } = {}) {
+    options: { external?: External; recovery?: TamperRecovery; beforeSubmit?: () => undefined } = {}) {
     const old = this.#read(input.execution.requestId).state;
     if (old) {
       guard.invalidate();
@@ -219,7 +259,7 @@ export class BillingLedger {
     const prepared = guard.consume(input);
     const { scope, fingerprint } = prepared;
     const { requestId, slots, inputHash, mode } = scope;
-    if (providerKey(scope) !== providerKey(provider)) throw conflict();
+    if (providerKey(scope) !== providerKey(provider) || scope.generation !== provider.generation) throw conflict();
     const ext = options.external;
     if (mode === 'external') {
       if (!z.uuid().safeParse(requestId).success || slots.some((slot, i) => slot !== requestId + '-' + i)) {
@@ -234,14 +274,18 @@ export class BillingLedger {
       kind: 'intent', requestId, slots, inputHash, mode, fingerprint, providerHash: providerKey(scope),
     });
     if (!claim.added) return view(claim.state);
+    const recovery = mode === 'external' ? ext!.recovery : options.recovery;
     try {
       if (options.beforeSubmit?.() !== undefined) throw conflict();
-      if (mode === 'external') ext!.recovery.beforeSubmit();
-      if (providerKey(scope) !== providerKey(provider) || prepare(input).fingerprint !== fingerprint) throw conflict();
+      if (mode === 'external' && !recovery) throw conflict();
+      recovery?.beforeSubmit();
+      if (providerKey(scope) !== providerKey(provider) || scope.generation !== provider.generation
+        || prepare(input).fingerprint !== fingerprint) throw conflict();
     } catch {
       return view(this.#append(requestId, { kind: 'pre_submit_failed' }).state);
     }
     this.#append(requestId, { kind: 'submitted' });
+    if (recovery) this.#proofs.set(requestId, { fingerprint, recovery, provider, successes: new Map() });
     const answer = await this.#wait(requestId, () => provider.submit(prepared));
     return answer ?? this.reconcile(requestId, provider);
   }
