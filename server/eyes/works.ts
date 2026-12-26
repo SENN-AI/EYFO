@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { lstat, mkdir, mkdtemp, readdir, rename } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import sharp from 'sharp';
 import { z } from 'zod';
 import { bundledFontDir } from '../../desktop/platform';
@@ -12,7 +13,7 @@ import { designSchema, slotBindingsOf, type Design } from './design/schema';
 import { exportInfographic, type InfographicInput } from './infographic';
 import { bindDirectory, check, fileName, projectRoot, readProjectFile, withProjectBoundary } from './portable/path-guard';
 import { digest, openPortableProject, type Manifest } from './portable/project-contract';
-import { recoverToDirectory, savePortableProject } from './portable/safe-store';
+import { assertContinuation, recoverToDirectory, savePortableProject } from './portable/safe-store';
 import { generatePosters, openPoster } from './poster';
 import { createProject, createRegion, preferenceLibrary } from './preferences';
 import { boardId, projectId, worksPath } from './routes';
@@ -247,26 +248,52 @@ export function desktopWorks(workspace: string) {
           bindDirectory(root);
           return true;
         }
-        const recoveryPath = (work: Work) =>
-          join(base, digest('restore:' + work.root.slice(-24) + ':' + work.summary.head).slice(0, 24));
-        async function load(kind: Kind) {
-          let root = path(kind);
-          let previous: Work | undefined;
-          // A recovery never renames or deletes an interrupted project. Follow
-          // only a private copy derived from this exact source and history.
-          while (await directory(root) && (await readdir(root)).length) {
-            parent();
-            const opened = await readWork(root, sheet, kind);
-            if (opened.future) return opened;
-            if (previous) {
-              const old = previous.manifest;
-              check(old.projectId === opened.manifest.projectId && JSON.stringify(old.versions) ===
-                JSON.stringify(opened.manifest.versions.slice(0, old.versions.length)), 'invalid_recovery');
-            }
-            previous = opened;
-            root = recoveryPath(opened);
+        // Retain the old 24-hex destination. Alternate slots share its first
+        // 20 digits so they remain discoverable if a residue is later moved.
+        async function recoverySlots(work: Work) {
+          const first = digest('restore:' + basename(work.root) + ':' + work.summary.head).slice(0, 24);
+          const prefix = first.slice(0, 20);
+          parent();
+          const names = (await readdir(base)).filter(name => name.startsWith(prefix) && /^[a-f0-9]{24}$/.test(name));
+          parent();
+          const occupied = new Set(names);
+          let next = first;
+          for (let n = 0; occupied.has(next); n++) {
+            check(n < 65536, 'no_recovery_slot');
+            next = prefix + n.toString(16).padStart(4, '0');
           }
-          return previous;
+          return { names: names.sort(), destination: join(base, next) };
+        }
+
+        async function load(kind: Kind) {
+          const root = path(kind);
+          if (!await directory(root) || !(await readdir(root)).length) return;
+          const opened = await readWork(root, sheet, kind);
+          if (opened.future) return opened;
+          let current: Work = opened;
+          const visited = new Set([basename(root)]);
+          while (true) {
+            let next: Work | undefined;
+            for (const name of (await recoverySlots(current)).names) {
+              if (visited.has(name)) continue;
+              visited.add(name);
+              // A failed attempt (including legacy directories without a
+              // manifest) never supersedes the last verified project.
+              try {
+                const copy = join(base, name);
+                if (!await directory(copy)) continue;
+                const candidate = await readWork(copy, sheet, kind);
+                if (candidate.future || candidate.summary.code === 'relocate_asset') continue;
+                assertContinuation(current.manifest, candidate.manifest);
+                if (current.manifest.versions.length === candidate.manifest.versions.length &&
+                  !isDeepStrictEqual(current.manifest, candidate.manifest)) continue;
+                next = candidate;
+                break;
+              } catch { parent(); }
+            }
+            if (!next) return current;
+            current = next;
+          }
         }
         const poster = async (work: Work, render = false) => {
           const view = await openPoster(work.root, render ? { fontDirectory: bundledFontDir() } : {});
@@ -341,12 +368,25 @@ export function desktopWorks(workspace: string) {
             await withProjectBoundary(() => { parent(); verify(); }, async () => {
               if (action.op === 'recover') {
                 check(work?.summary.canRecover, 'invalid_recovery');
-                const copy = recoveryPath(work);
-                await directory(copy, true);
-                const target = bindDirectory(copy);
-                const result = await withProjectBoundary(() => { parent(); verify(); target(); },
-                  () => recoverToDirectory(root, copy, live, action.head));
-                if (!result.ok) throw new Error(result.code);
+                const { destination } = await recoverySlots(work);
+                check(live(), 'expired');
+                // Staging names cannot match a published work. Even a crash
+                // after the T28 commit leaves the source visible and retryable.
+                const stage = await mkdtemp(join(base, '.recover-'));
+                const target = bindDirectory(stage);
+                await withProjectBoundary(() => { parent(); verify(); target(); }, async () => {
+                  const result = await recoverToDirectory(root, stage, live, action.head);
+                  if (!result.ok) throw new Error(result.code);
+                  const copy = await readWork(stage, sheet, kind);
+                  check(!copy.future && copy.summary.verified && copy.summary.head === result.head &&
+                    isDeepStrictEqual(copy.manifest, work.manifest), 'invalid_recovery');
+                  if (kind === 'poster') await poster(copy);
+                  check(digest(await readProjectFile(root, 'manifest.json')) === action.head, 'stale_head');
+                  check(!await lstat(destination).catch(missing), 'destination_not_empty');
+                  target();
+                  check(live(), 'expired');
+                  await rename(stage, destination);
+                });
               } else if (action.op === 'poster') {
                 check(template, 'invalid_template');
                 const batch = await posterPair(template, sheet);
@@ -366,8 +406,10 @@ export function desktopWorks(workspace: string) {
                 if (digest(latest) !== action.head) throw stale();
                 const dir = exportFolder(home);
                 if (!await exists(dir)) await mkdir(dir, { mode: 0o700 });
+                const verifyExport = bindDirectory(dir);
                 exported = 'EYES-' + randomUUID() + (kind === 'poster' ? '.png' : '.svg');
-                check(active() && (await publishOnce(exportFile(home, exported), bytes, live)).equals(bytes), 'export_failed');
+                const canExport = () => { verifyExport(); return live(); };
+                check((await publishOnce(exportFile(home, exported), bytes, canExport)).equals(bytes), 'export_failed');
               } else {
                 const view = await poster(work!, action.op === 'title');
                 check(active(), 'expired');

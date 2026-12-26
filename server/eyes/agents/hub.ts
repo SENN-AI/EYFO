@@ -152,6 +152,9 @@ async function decode(event: ImageEvent, run: Run, needed: Feature[], approval: 
   return { bytes, hash, format, width: info.width, height: info.height };
 }
 
+// The billing fence runs synchronously before the durable request claim.
+export type SubmissionGate = (claim: () => void) => void;
+
 export class AgentHub {
   private understanding = new Map<string, UnderstandingAdapter>();
   private execution = new Map<string, ExecutionAdapter>();
@@ -179,7 +182,7 @@ export class AgentHub {
 
   cancel(id: string) { this.active.get(id)?.abort(); }
 
-  async run(raw: Request, onSubmission?: () => void): Promise<Result> {
+  async run(raw: Request, onSubmission?: SubmissionGate): Promise<Result> {
     const reader = raw.role === 'understanding' ? this.understanding.get(raw.adapter) : undefined;
     const writer = raw.role === 'execution' ? this.execution.get(raw.adapter) : undefined;
     const adapter = reader ?? writer;
@@ -250,8 +253,14 @@ export class AgentHub {
           if (submitted) throw new Error('Repeated submission');
           if (check()) throw new Error('Capability changed');
           if (existsSync(run.turn.output) && readdirSync(run.turn.output).length) throw new Error('Stale output');
-          if (!this.store.claim(requestId, approval.fingerprint)) throw new Error('Already submitted');
-          onSubmission?.();
+          let claimed = false;
+          const claim = () => {
+            if (!this.store.claim(requestId, approval.fingerprint)) throw new Error('Already submitted');
+            claimed = true;
+          };
+          if (onSubmission) onSubmission(claim);
+          else claim();
+          if (!claimed) throw new Error('Missing submission claim');
           submitted = true;
           submittedAt = Date.now();
           this.store.record(requestId, role, start, 'submitted', 'authorized');

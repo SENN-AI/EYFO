@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { generationHost, localOpinion } from '../../desktop/platform/generation';
 import { AgentHub, AgentStore, codexAdapters, discover, discoverCodex } from './agents';
 import { agyUnderstanding } from './agents/agy';
-import { approvalFor, type ExecutionAdapter, type Request, type Run, type UnderstandingAdapter } from './agents/hub';
+import { approvalFor, type ExecutionAdapter, type Request, type Run, type SubmissionGate, type UnderstandingAdapter } from './agents/hub';
 import { digest } from './agents/store';
 import { PublicationPending, publishOnce } from './atomic-file';
 import { gallery, type Candidate } from './candidates';
@@ -369,7 +369,7 @@ export function generationService(workspace: string, project: Project, factory =
       })).intentVersionId;
       await save('-inputs', { intent, base, reader: reader.id, requested, manifest });
       const run = async (step: 'read' | 'generate' | 'review' | 'calibrate', pair: Pair, prompt: string,
-        images: Request['images'], execution: string, live: () => boolean, requestId = id + '-' + step, submitted?: () => void) => {
+        images: Request['images'], execution: string, live: () => boolean, requestId = id + '-' + step, submitted?: SubmissionGate) => {
         const drawing = step === 'generate' || step === 'calibrate';
         const adapter = drawing ? pair.writer : pair.reader;
         const request: Request = {

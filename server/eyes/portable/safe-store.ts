@@ -182,16 +182,22 @@ async function reclaimPart(base: string, pending: string, data: Map<string, Buff
   if (result.proof) await removeOwned(base, result.proof);
 }
 
-function assertAppend(previous: Manifest, next: Manifest) {
+// A reopened recovery may have accumulated more than one later revision.
+// Its entire protected prefix must still match the source of the recovery.
+export function assertContinuation(previous: Manifest, next: Manifest) {
   check(previous.projectId === next.projectId && previous.board.boardId === next.board.boardId &&
-    next.versions.length === previous.versions.length + 1 &&
     next.versions.at(-1)?.versionId === next.currentVersionId &&
-    isDeepStrictEqual(previous.versions, next.versions.slice(0, -1)) &&
+    isDeepStrictEqual(previous.versions, next.versions.slice(0, previous.versions.length)) &&
     isDeepStrictEqual(previous.assets, next.assets.slice(0, previous.assets.length)) &&
     isDeepStrictEqual(previous.history, next.history.slice(0, previous.history.length)), 'immutable_history');
   for (const node of previous.board.nodes) {
     if (node.locked) check(isDeepStrictEqual(node, next.board.nodes.find(n => n.nodeId === node.nodeId)), 'locked_node');
   }
+}
+
+function assertAppend(previous: Manifest, next: Manifest) {
+  check(next.versions.length === previous.versions.length + 1, 'immutable_history');
+  assertContinuation(previous, next);
 }
 
 async function head(root: string) {

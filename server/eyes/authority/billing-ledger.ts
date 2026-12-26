@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { rejectProject } from '../../../desktop/platform/cli';
 import { digest } from '../agents/store';
-import type { Approval } from '../agents/hub';
+import type { Approval, SubmissionGate } from '../agents/hub';
 import { AuthorityError, hash, id, parse } from './command-guard';
 import { ApprovalGuard, prepare, slots, type Prepared, type Submission } from './approval-guard';
 import { TamperRecovery } from './tamper-recovery';
@@ -30,7 +30,7 @@ const entry = z.strictObject({
 type Event = z.infer<typeof entry>['event'];
 type Intent = z.infer<typeof intent>;
 type Preflight = { preflight: 'codex_auth_binding_failed' };
-type Send = (submitted: () => void) => Promise<Receipt | Preflight | undefined>;
+type Send = (submitted: SubmissionGate) => Promise<Receipt | Preflight | undefined>;
 type State = {
   reason?: Preflight['preflight'];
   intent: Intent; results: Receipt['results']; canceled: boolean;
@@ -39,7 +39,7 @@ type State = {
 interface Provider {
   recipient: string; tool: string; identity: string; generation: string; mode: 'external' | 'managed';
   adapterPreflight?: true;
-  submit(input: Prepared, submitted: () => void): ReturnType<Send>;
+  submit(input: Prepared, submitted: SubmissionGate): ReturnType<Send>;
   lookup(requestId: string): Promise<Receipt | undefined>;
 }
 const providerKey = (p: Pick<Provider, 'mode' | 'recipient' | 'tool' | 'identity'>) =>
@@ -268,8 +268,12 @@ export class BillingLedger {
     let submitted = false;
     let closed = false;
     let reason: Preflight['preflight'] | undefined;
-    const mark = () => {
-      if (closed || submitted) throw conflict();
+    const deadline = performance.now() + this.#timeoutMs;
+    const mark: SubmissionGate = claim => {
+      // Do not rely on timer dispatch: a slow synchronous preflight may
+      // already have exhausted the budget before the event loop resumes.
+      if (closed || submitted || performance.now() >= deadline) throw conflict();
+      claim();
       this.#append(requestId, { kind: 'submitted' });
       submitted = true;
     };
@@ -372,7 +376,8 @@ export class BillingLedger {
     if (recovery) this.#proofs.set(requestId, { fingerprint, recovery, provider: new WeakRef(provider),
       remaining: new Set(slots), successes: new Map() });
     const answer = await this.#dispatch(requestId, submitted => {
-      if (mode !== 'managed' || !provider.adapterPreflight) submitted();
+      // Direct providers have no separate AgentStore reservation.
+      if (mode !== 'managed' || !provider.adapterPreflight) submitted(() => {});
       return provider.submit(prepared, submitted);
     }, options.onTimeout);
     return answer ?? this.reconcile(requestId, provider);

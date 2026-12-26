@@ -152,12 +152,13 @@ export async function checkBoardPublication(file: string, inspected: Inspection)
   };
 }
 
-async function stageFile(file: string, bytes: Buffer) {
+async function stageFile(file: string, bytes: Buffer, canPublish?: () => boolean) {
   const handle = await open(file, 'wx', 0o600);
   let owner: BigIntStats | undefined;
   try {
     try {
       owner = await handle.stat({ bigint: true });
+      if (canPublish && !canPublish()) throw new Error('stale version');
       await handle.writeFile(bytes);
       await handle.sync();
     } finally { await handle.close(); }
@@ -174,6 +175,7 @@ async function stageFile(file: string, bytes: Buffer) {
 // to a new official version, so reserve its reconciliation record before link.
 export async function publishOnce(file: string, bytes: Buffer, canPublish?: () => boolean,
   board?: { previous: Baseline; verifyInputs(): Promise<void>; processExists(pid: number): boolean }): Promise<Buffer> {
+  if (canPublish && !canPublish()) throw new Error('stale version');
   if (board) {
     if (lstatSync(file, { throwIfNoEntry: false })) throw new Error('stale version');
     await reclaimInterruptedWrite(file, board.processExists);
@@ -182,7 +184,10 @@ export async function publishOnce(file: string, bytes: Buffer, canPublish?: () =
     catch (error) { if (!missing(error)) throw error; }
   }
   const staged = join(dirname(file), `.${basename(file)}.${randomUUID()}.tmp`);
-  const owner = await stageFile(staged, bytes);
+  // Probing for a concurrent winner yielded. Recheck the destination
+  // directory before creating any staging file, then again before link.
+  if (canPublish && !canPublish()) throw new Error('stale version');
+  const owner = await stageFile(staged, bytes, canPublish);
   let pending: BigIntStats | undefined;
   let linked = false;
   try {

@@ -12,6 +12,7 @@ import test from 'node:test'
 import sharp from 'sharp'
 import { startAuthority } from '../../server/eyes/local-authority-service.ts'
 import { boardId, projectId, candidateCommand, sessionHeader } from '../../server/eyes/routes.ts'
+import { openPoster } from '../../server/eyes/poster/index.ts'
 import { desktopWorks } from '../../server/eyes/works.ts'
 import { LoginBindingDenied } from '../../server/eyes/agents/hub.ts'
 import { createProject, createRegion, preferenceLibrary } from '../../server/eyes/preferences/index.ts'
@@ -70,7 +71,8 @@ async function fixture(t) {
         async generate(run) {
           if (control.bindingDenied) throw new LoginBindingDenied()
           if (control.startup) await control.startup
-          run.submitted()
+          control.synchronousStartup?.()
+          try { run.submitted() } finally { control.attempted?.() }
           calls.push(run.request.purpose)
           control.submitted = run.request
           if (control.unknown) throw Error(apiKey)
@@ -1627,6 +1629,7 @@ for (const verification of [true, false]) {
     const entries = (await readdir(folder)).filter(name => name.startsWith(digest(offer.requestId))).sort()
     assert.deepEqual(await Promise.all(entries.map(async name =>
       JSON.parse(await readFile(join(folder, name), 'utf8')).event.kind)), ['intent', 'pre_submit_failed'])
+    await assert.rejects(fs.lstat(join(f.root, 'eyes-agents', digest(offer.requestId) + '.claim')), { code: 'ENOENT' })
     assert.deepEqual(f.calls, verification ? [] : ['analyze'])
   })
 }
@@ -1637,10 +1640,165 @@ test('Billing | timeout before run.submitted closes the fence against a late sta
   await f.restart()
   const gate = Promise.withResolvers()
   f.startup = gate.promise
+  const attempt = Promise.withResolvers()
+  f.attempted = attempt.resolve
   const offer = await f.prepare()
   try { assert.equal((await f.confirm(offer)).status, 'pre_submit_failed') }
   finally { gate.resolve() }
-  await new Promise(done => setTimeout(done, 80))
+  await attempt.promise
   assert.deepEqual(f.calls, ['analyze'])
   assert.equal(new BillingLedger(f.root, [f.workspace]).inspect(offer.requestId).status, 'pre_submit_failed')
+  await assert.rejects(fs.lstat(join(f.root, 'eyes-agents', digest(offer.requestId) + '.claim')), { code: 'ENOENT' })
 })
+
+test('Billing | the monotonic deadline also prevents a claim before the timeout callback can run', async t => {
+  const f = await fixture(t)
+  f.billingTimeoutMs = 40
+  await f.restart()
+  let attempted = false
+  f.synchronousStartup = () => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80)
+    attempted = true
+  }
+  const offer = await f.prepare()
+  assert.equal((await f.confirm(offer)).status, 'pre_submit_failed')
+  assert.equal(attempted, true)
+  assert.deepEqual(f.calls, ['analyze'])
+  await assert.rejects(fs.lstat(join(f.root, 'eyes-agents', digest(offer.requestId) + '.claim')), { code: 'ENOENT' })
+})
+
+test('Works | a second crash during recovery leaves the HTTP preview intact and permits recovery elsewhere', async t => {
+  const f = await fixture(t)
+  await f.restart(true)
+  const save = action => f.call(works, command(action))
+  await save({ op: 'init' })
+  const { infographic: work } = await save(diagram)
+  const base = join(f.workspace, 'works')
+  const source = join(base, work.id)
+  const original = await readFile(join(source, 'manifest.json'))
+  await writeFile(join(source, '.eyes-99999-' + work.head + '.pending'), original)
+  const recovery = { op: 'recover', kind: 'infographic', head: work.head }
+  const preview = works + '/' + work.id + '/preview.png' + query
+  const bytes = Buffer.from(await (await f.raw(preview)).arrayBuffer())
+  // Kill a separate writer at the last T28 rename. Its incomplete directory
+  // and linked files must survive, but must not become the effective root.
+  const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import fs from 'node:fs/promises'
+    import { syncBuiltinESMExports } from 'node:module'
+    import { desktopWorks } from './server/eyes/works.ts'
+    const rename = fs.rename
+    fs.rename = async (from, to) => {
+      if (from.endsWith('.pending') && to.endsWith('manifest.json')) process.exit(73)
+      return rename(from, to)
+    }
+    syncBuiltinESMExports()
+    await desktopWorks(process.argv[1])('first', () => true, JSON.parse(process.argv[2]))
+  `, f.workspace, JSON.stringify({ projectId, boardId, action: recovery })], { encoding: 'utf8', timeout: 20000 })
+  assert.equal(child.status, 73, child.stderr)
+  const [leftover] = (await readdir(base)).filter(name => name !== work.id)
+  const stage = join(base, leftover)
+  const interrupted = await readdir(stage)
+  assert.ok(interrupted.some(name => name.endsWith('.pending')) && !interrupted.includes('manifest.json'))
+  // Also simulate a residue at the original, pre-upgrade destination.
+  const legacy = digest('restore:' + work.id + ':' + work.head).slice(0, 24)
+  if (leftover !== legacy) await fs.cp(stage, join(base, legacy), { recursive: true })
+  await f.restart(true)
+  const pending = (await f.call(works + query)).infographic
+  assert.equal(pending.code, 'pending')
+  assert.equal(pending.canRecover, true)
+  const response = await f.raw(preview)
+  assert.equal(response.status, 200)
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes)
+  const restored = (await save(recovery)).infographic
+  assert.ok(restored.verified)
+  assert.equal(restored.head, work.head)
+  const copies = (await readdir(base)).filter(name => ![work.id, legacy, leftover].includes(name))
+  assert.equal(copies.length, 1)
+  const project = await openPortableProject(join(base, copies[0]))
+  assert.deepEqual(project.issues, [])
+  assert.equal(project.manifestHash, work.head)
+  assert.deepEqual(await readdir(stage), interrupted)
+  assert.deepEqual(await readdir(join(base, legacy)), interrupted)
+  assert.deepEqual(await readFile(join(source, 'manifest.json')), original)
+  await f.restart(true)
+  assert.equal((await save({ ...diagram, slots: 6, head: work.head })).infographic.versions, 2)
+  assert.deepEqual(f.calls, [])
+})
+
+test('Works | recovery rejects a divergent history, changed assets or moved locked nodes', async t => {
+  const f = await fixture(t)
+  await f.restart(true)
+  const save = action => f.call(works, command(action))
+  await save({ op: 'init' })
+  const { poster } = await save({ op: 'poster' })
+  const base = join(f.workspace, 'works')
+  const original = join(base, poster.id)
+  const copy = join(base, digest('restore:' + poster.id + ':' + poster.head).slice(0, 24))
+  await fs.cp(original, copy, { recursive: true })
+  // Exercise the prefix checks even when the copy has a later valid version.
+  await (await openPoster(copy)).select('A')
+  const advanced = await openPortableProject(copy)
+  assert.equal(advanced.manifest.versions.length, poster.versions + 1)
+  await writeFile(join(original, '.eyes-99999-' + poster.head + '.pending'), 'interrupted')
+  for (const change of [
+    next => { next.history[0].runId = randomUUID() },
+    next => { next.assets[0].originalName = '其他.png' },
+    next => { next.board.nodes[0].x++ },
+  ]) {
+    const next = structuredClone(advanced.manifest)
+    change(next)
+    await writeFile(join(copy, 'manifest.json'), JSON.stringify(next))
+    assert.deepEqual((await openPortableProject(copy)).issues, [])
+    const retained = (await f.call(works + query)).poster
+    assert.equal(retained.head, poster.head)
+    assert.ok(retained.readOnly && retained.canRecover)
+  }
+  const recovered = await save({ op: 'recover', kind: 'poster', head: poster.head })
+  assert.ok(recovered.poster.verified)
+  assert.equal(recovered.poster.head, poster.head)
+  assert.deepEqual(f.calls, [])
+})
+
+for (const name of ['exports', 'eyes-templates', 'eyes-preferences']) {
+  for (const phase of ['stage', 'link']) {
+    test('Works | parent swap before ' + phase + ' cannot redirect ' + name, async t => {
+      const f = await fixture(t)
+      await f.restart(true)
+      const save = action => f.call(works, command(action))
+      let action = { op: 'init' }
+      if (name !== 'eyes-templates') await save(action)
+      if (name === 'exports') {
+        const { infographic } = await save(diagram)
+        action = { op: 'export', kind: 'infographic', head: infographic.head }
+      } else if (name === 'eyes-preferences') action = { op: 'remember', ratio: '2:1', previous: null }
+      const dir = join(f.workspace, name)
+      const moved = join(f.root, 'moved')
+      const stat = fs.lstat
+      const open = fs.open
+      let swapped = false, redirected = false
+      try {
+        fs.lstat = async (file, ...args) => {
+          const candidate = String(file)
+          if (!swapped && candidate.startsWith(dir) &&
+            (phase === 'stage' ? /\.(?:json|svg)$/.test(candidate) : candidate.endsWith('.tmp'))) {
+            swapped = true
+            await fs.rename(dir, moved)
+            await fs.symlink(moved, dir, 'junction')
+          }
+          return stat(file, ...args)
+        }
+        fs.open = async (file, ...args) => {
+          if (swapped && String(file).startsWith(dir) && args[0] === 'wx') redirected = true
+          return open(file, ...args)
+        }
+        syncBuiltinESMExports()
+        const res = await f.raw(works, command(action))
+        assert.equal(swapped, true)
+        assert.equal(redirected, false)
+        assert.equal(res.status, 403)
+        assert.ok((await readdir(moved)).every(file => file.endsWith('.tmp')))
+      } finally { fs.lstat = stat; fs.open = open; syncBuiltinESMExports() }
+      assert.deepEqual(f.calls, [])
+    })
+  }
+}
