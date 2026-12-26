@@ -1,3 +1,4 @@
+import { GenerationPanel } from './GenerationPanel';
 import { memo, useEffect, useRef, useState } from 'react';
 import { Background, ReactFlow, useNodesState, type Node, type NodeProps, type ReactFlowInstance } from '@xyflow/react';
 import { ArrowUp, Focus, ImagePlus } from 'lucide-react';
@@ -181,9 +182,25 @@ export function Desk({ initial }: { initial: BoardSnapshot }) {
     };
   }, []);
 
+  const [editing, setEditing] = useState('');
+  const board = latest.current;
+  const locked = board.blocks.some(b => b.data.groupContentLocked);
+  const selected = nodes.filter(node => node.selected && node.data.thumbnail).map(node => {
+    const block = board.blocks.find(b => b.blockId === node.id);
+    const asset = board.assets.find(a => a.assetId === block?.data.assetId);
+    return { id: node.id, title: node.data.title, preview: node.data.thumbnail!,
+      width: asset!.width!, height: asset!.height! };
+  });
+
   function submit() {
     const value = input.current!.value.trim();
     if (!value || !flow.current) return;
+    if (editing) {
+      commit(() => ({ kind: 'changeText', id: editing, text: value }));
+      setEditing('');
+      input.current!.value = '';
+      return;
+    }
     const position = center();
     commit(() => ({ kind: 'note', text: value, position }));
     input.current!.value = '';
@@ -198,18 +215,40 @@ export function Desk({ initial }: { initial: BoardSnapshot }) {
     }}>
     <header className="eyes-top">
       <b>EYES</b><span>{initial.board.name}　/　{nodes.length} 个节点</span>
-      <span>{saving ? '保存中' : '本地离线'}</span>
+      <span>{saving ? '保存中' : '本地画板'}</span>
       <button disabled={running || !nodes.some(n => n.data.thumbnail)} onClick={() => {
         setRunning(true);
         setError('');
         void inspect(scope, setText).catch(() => setError('素材检查中断')).finally(() => setRunning(false));
       }}>检查素材</button>
+      <button disabled={!nodes.length || !!saving}
+        onClick={() => commit(() => ({ kind: 'contentLock', locked: !locked }))}>{locked ? '解锁全组' : '锁定全组'}</button>
+      <GenerationPanel selected={selected} version={board.board.updatedAt} scope={scope} locked={locked}
+        saving={!!saving} brief={() => input.current!.value.trim()}
+        onBoard={next => { latest.current = next; setNodes(cards(next)); }}
+        onSamples={async samples => {
+          const before = latest.current.blocks.length;
+          for (const [i, sample] of samples.entries()) {
+            commit(() => ({ kind: 'import', ...sample, position: { x: 32 + i * 246, y: 64 } }));
+          }
+          await queue.current;
+          const ids = latest.current.blocks.slice(before).map(b => b.blockId);
+          if (ids.length !== 3) throw new Error('添加测试图失败');
+          setNodes(rows => rows.map(n => ({ ...n, selected: ids.slice(0, 2).includes(n.id) })));
+          return ids;
+        }}/>
       <input hidden ref={choose} type="file" accept="image/png,image/jpeg,image/webp" multiple
         onChange={event => { add([...event.target.files!]); event.target.value = ''; }} />
       <button className="eyes-primary" onClick={() => choose.current?.click()}><ImagePlus size={16} /> 添加图片</button>
     </header>
     <ReactFlow<Card> nodes={nodes} nodeTypes={nodeTypes} onNodesChange={onNodesChange}
       onInit={api => { flow.current = api; }} onMove={(_, view) => setZoom(Math.round(view.zoom * 100))}
+      onNodeDoubleClick={(_, node) => {
+        if (node.data.thumbnail) return;
+        setEditing(node.id);
+        input.current!.value = node.data.body ?? '';
+        input.current!.focus();
+      }}
       nodesConnectable={false} deleteKeyCode={null} panOnScroll zoomOnPinch zoomOnScroll={false}
       minZoom={0.1} maxZoom={4} onNodeDragStop={(_, node, moved) => {
         const positions = (moved.length ? moved : [node]).map(({ id, position }) => ({ id, position }));
@@ -227,10 +266,12 @@ export function Desk({ initial }: { initial: BoardSnapshot }) {
       <output aria-live="polite" data-active={running}>
         {error || <><span>{text}</span>　<small>{progress}</small></>}
       </output>
-      <input ref={input} maxLength={500} placeholder="记下创意，回车添加到画布…"
+      <input ref={input} maxLength={500} placeholder={editing ? "回车保存文字，Esc 取消" : "输入创意，回车添加笔记，或点「理解 × 执行」…"}
         onBlur={e => ime.current.end(e.timeStamp)} onCompositionStart={() => ime.current.start()} onCompositionEnd={e => ime.current.end(e.timeStamp)}
-        onKeyDown={e => { if (ime.current.submit(e.nativeEvent)) { e.preventDefault(); submit(); } }} />
-      <button className="eyes-primary" title="添加笔记" onClick={submit}><ArrowUp size={18} /></button>
+        onKeyDown={e => {
+          if (e.key === 'Escape' && !e.nativeEvent.isComposing) { input.current!.value = ''; setEditing(''); }
+          if (ime.current.submit(e.nativeEvent)) { e.preventDefault(); submit(); } }} />
+      <button className="eyes-primary" title={editing ? '保存文字' : '添加笔记'} onClick={submit}><ArrowUp size={18} /></button>
     </div>
   </main>;
 }

@@ -103,6 +103,10 @@ function prepare(raw: Request, adapter: Adapter) {
   return { approval, request: Object.freeze({ ...request, images: Object.freeze(images) }) };
 }
 
+export function approvalFor(request: Request, adapter: Adapter) {
+  return prepare(request, adapter).approval;
+}
+
 async function decode(event: ImageEvent, run: Run, needed: Feature[], approval: Approval, submittedAt: number) {
   if (event?.type !== 'imageGeneration' || !event.eventId?.trim() || event.requestId !== run.request.requestId
     || !event.savedPath || !isAbsolute(event.savedPath)

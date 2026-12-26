@@ -14,7 +14,7 @@ import type { Edit } from '../../src/eyes/commands';
 const assetIdPattern = /^img_[0-9a-f]{32}$/;
 const previewPath = (id: string) => '/api/local/assets/' + projectId + '/' + id + '/thumb.webp';
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
-async function readSafe(file: string) {
+export async function readSafe(file: string) {
   const stat = await lstat(file);
   if (!stat.isFile() || stat.nlink !== 1) throw new Error('unsafe file');
   return readFile(file);
@@ -63,10 +63,12 @@ export async function openProject(workspace: string) {
   const past: BoardSnapshot[] = [];
   const future: BoardSnapshot[] = [];
   let writing = false;
-  async function apply(expected: string, action: Edit, active: () => boolean) {
+  // Only a service-side candidate lookup may supply an adoption pointer.
+  type Import = Extract<Edit, { kind: 'import' }>;
+  async function apply(expected: string, action: Edit | (Import & { adoption: string }), active: () => boolean) {
     if (writing || expected !== snapshot.board.updatedAt || snapshot.layers[0].locked !== false
-      || snapshot.blocks.some(b => b.data.locked || b.data.groupPositionLocked || b.data.groupContentLocked
-        || b.data.groupContentsLocked)) throw new Error('conflict or lock');
+      || snapshot.blocks.some(b => b.data.locked || b.data.groupPositionLocked || b.data.groupContentsLocked
+        || (b.data.groupContentLocked && action.kind !== 'contentLock'))) throw new Error('conflict or lock');
     writing = true;
     try {
       await projectPaths(workspace);
@@ -85,6 +87,7 @@ export async function openProject(workspace: string) {
         return index;
       }
       if (action.kind === 'import') {
+        if ('adoption' in action) Object.assign(next.board, { selectedCandidateId: action.adoption });
         const bytes = Buffer.from(action.bytes, 'base64');
         const magic = bytes.subarray(0, 12).toString('hex');
         if (!/^(ffd8ff|89504e470d0a1a0a|52494646.{8}57454250)/.test(magic)) throw new Error('unsupported image');
@@ -119,6 +122,15 @@ export async function openProject(workspace: string) {
           size: { width: 224, height: 126 }, zIndex: next.blocks.length,
           data: { title: '创意笔记', body: action.text }, createdAt: timestamp, updatedAt: timestamp,
         });
+      } else if (action.kind === 'contentLock') {
+        if (!next.blocks.length) throw new Error('empty group');
+        next.blocks = next.blocks.map(block => ({ ...block, updatedAt: timestamp,
+          data: { ...block.data, groupContentLocked: action.locked } }));
+      } else if (action.kind === 'changeText') {
+        const index = lookup(action.id);
+        const block = next.blocks[index];
+        if (block.type !== 'text') throw new Error('expected text');
+        next.blocks[index] = { ...block, updatedAt: timestamp, data: { ...block.data, body: action.text } };
       } else if (action.kind === 'move') {
         for (const { id, position } of action.positions) {
           const index = lookup(id);
@@ -135,7 +147,9 @@ export async function openProject(workspace: string) {
       const bytes = Buffer.from(JSON.stringify(next));
       if (!(await readSafe(currentPath())).equals(head) || !active()
         || !(await publishOnce(revisionPath(revision + 1), bytes)).equals(bytes)) throw new Error('stale version');
-      if (action.kind === 'undo') {
+      if (action.kind === 'contentLock' || 'adoption' in action) {
+        past.length = future.length = 0;
+      } else if (action.kind === 'undo') {
         past.pop();
         future.push(snapshot);
       } else {
