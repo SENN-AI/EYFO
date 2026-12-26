@@ -60,6 +60,24 @@ const overlaps = (a: Bounds, b: Bounds) => a.x < b.x + b.width && b.x < a.x + a.
   a.y < b.y + b.height && b.y < a.y + a.height;
 const blocked = (code: string) => ({ preview: true, exportAllowed: false, code } as const);
 
+// A measured line may wrap within one paragraph, never across its boundary.
+// Each empty paragraph (including a final newline) needs its own empty line.
+function preservesParagraphs(text: string, lines: string[]) {
+  const paragraphs = text.split(/\r\n?|\n/);
+  let index = 0;
+  let offset = 0;
+  for (const line of lines) {
+    const paragraph = paragraphs[index];
+    if (paragraph === undefined || !paragraph.startsWith(line, offset)) return false;
+    offset += line.length;
+    if (offset === paragraph.length) {
+      index++;
+      offset = 0;
+    }
+  }
+  return index === paragraphs.length;
+}
+
 // Use the returned, remeasured design for export. Never mutate the protected source.
 export async function checkFonts(source: Design, env: FontEnvironment) {
   const parsed = designSchema.safeParse(source);
@@ -90,7 +108,7 @@ export async function checkFonts(source: Design, env: FontEnvironment) {
     if (result?.fontsReady !== true || !result.face || !same(result.face, item.font) ||
         !rect.safeParse(result.bounds).success || !Array.isArray(result.lines) || !result.lines.length ||
         !result.lines.every(line => typeof line === 'string') ||
-        result.lines.join('') !== item.text.replace(/\r?\n/g, '')) {
+        !preservesParagraphs(item.text, result.lines)) {
       return blocked(missing ? 'missing_font_export_blocked' : 'measurement_required');
     }
     if (!inside(result.bounds, item.bounds) || boxes.some(box => overlaps(box, result.bounds))) {

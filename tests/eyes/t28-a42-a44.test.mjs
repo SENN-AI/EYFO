@@ -247,6 +247,21 @@ function interrupt(root, next, phase) {
     import { savePortableProject } from './server/eyes/portable/safe-store.ts';
     const { root, phase, manifest, expectedHead, entries } = JSON.parse(process.argv[1]);
     const files = new Map(entries.map(([path, bytes]) => [path, Buffer.from(bytes, 'base64')]));
+    if (phase === 'rollback_busy') {
+      const { default: fs } = await import('node:fs/promises');
+      const { syncBuiltinESMExports } = await import('node:module');
+      const unlink = fs.unlink;
+      let blocked = false;
+      fs.rename = async () => { throw Object.assign(Error('rename'), { code: 'EPERM' }); };
+      fs.unlink = async file => {
+        if (!file.endsWith('.preview.png')) return unlink(file);
+        blocked = true;
+        throw Object.assign(Error('unlink'), { code: 'EBUSY' });
+      };
+      syncBuiltinESMExports();
+      const result = await savePortableProject(root, { manifest, expectedHead, files });
+      process.exit(blocked && result.code === 'EPERM' ? 71 : 73);
+    }
     await savePortableProject(root, { manifest, expectedHead, files, checkpoint(stage) {
       if (stage === phase) process.exit(71);
     } });
@@ -613,4 +628,116 @@ test('A43 | sharp 实测不同字宽，替代字体重新换行且无法读取�
     assert.ok(!keys.includes('lines'));
     assert.ok(!keys.includes('measuredBounds'));
   }
+});
+
+test('A44 | 同一操作连续两次登记中断，合并核验两个已退出写入者', async t => {
+  const { root, old, next } = await fixture(t);
+  interrupt(root, next, 'registered');
+  interrupt(root, next, 'registered');
+  const markers = (await readdir(root)).filter(n => n.endsWith('.pending'));
+  assert.equal(markers.length, 2);
+  for (const name of markers) assert.deepEqual(await readFile(join(root, name)), serializeManifest(next.manifest));
+  assert.equal((await openPortableProject(root)).manifestHash, old.manifestHash);
+  await checkRetry(root, old, next);
+  assert.deepEqual(await exportPortableProject(root), serializeManifest(next.manifest));
+});
+
+test('A44 | 替换失败且回滚预览被占用，进程退出后仍有可核验的恢复凭据', async t => {
+  const { root, old, next } = await fixture(t);
+  interrupt(root, next, 'rollback_busy');
+  const entries = await readdir(root);
+  assert.ok(entries.includes(next.manifest.versions[1].preview.path));
+  assert.ok(!entries.includes(next.manifest.versions[1].design.path));
+  const markers = entries.filter(n => n.endsWith('.pending'));
+  assert.equal(markers.length, 1);
+  assert.deepEqual(await readFile(join(root, markers[0])), serializeManifest(next.manifest));
+  assert.equal((await openPortableProject(root)).manifestHash, old.manifestHash);
+  await checkRetry(root, old, next);
+  assert.deepEqual(await exportPortableProject(root), serializeManifest(next.manifest));
+});
+
+test('A44 | 清理 part 后 proof 被占用，重试回收孤立凭据并可导出', async t => {
+  const { root, old, next } = await fixture(t);
+  interrupt(root, next, 'writing_file');
+  const proof = (await readdir(root)).find(n => n.endsWith('.part.proof'));
+  assert.ok(proof);
+  await fault('unlink', name => name.endsWith(proof), 'EBUSY', async () => {
+    const result = await savePortableProject(root, next);
+    assert.equal(result.code, 'EBUSY');
+  });
+  assert.equal((await openPortableProject(root)).manifestHash, old.manifestHash);
+  assert.ok((await readdir(root)).includes(proof));
+  await checkRetry(root, old, next);
+  assert.deepEqual(await exportPortableProject(root), serializeManifest(next.manifest));
+});
+
+test('A42 | 中文紧邻本机路径、ASCII 紧邻系统根段均拒绝', async t => {
+  const { root } = await sandbox(t);
+  for (const dir of ['bin', 'sbin', 'usr', 'etc', 'var', 'opt', 'tmp', 'Users', 'home', 'root',
+    'Applications', 'Library', 'System']) {
+    const m = structuredClone(snapshot().manifest);
+    m.assets[0].originalName = 'CLI位于/' + dir + '/sh';
+    assert.throws(() => serializeManifest(m), { code: 'private_data' });
+    m.board.name = 'CLI/' + dir + '/sh';
+    m.assets[0].originalName = '原图.png';
+    assert.throws(() => loadManifest(json(m)), { code: 'private_data' });
+  }
+  for (const value of ['CLI位于/bin/sh', '路径/custom/tool', 'π/other/location']) {
+    const input = structuredClone(design);
+    input.layers[1].text = value;
+    assert.equal((await savePortableProject(root, snapshot(null, input))).code, 'private_data');
+  }
+});
+
+test('A43 | 替代字体可增加软换行，不能合并硬换行、空段或末尾换行', async () => {
+  const input = structuredClone(design);
+  const env = { available: [replacement],
+    substitutions: [{ layerId: 'title', original: face, replacement, confirmed: true }] };
+  for (const [value, invalid, valid] of [
+    ['中文\n标题', ['中文标题'], ['中', '文', '标题']],
+    ['中文\r\n标题', ['中', '文标题'], ['中文', '标', '题']],
+    ['中文\n\n标题', ['中文', '标题'], ['中文', '', '标题']],
+    ['\n中文\n', ['中文'], ['', '中文', '']],
+    ['中文\n', ['中文'], ['中文', '']],
+  ]) {
+    input.layers[1].text = value;
+    const measured = lines => checkFonts(input, { ...env, measure: async item => ({ ...await measure(item), lines }) });
+    assert.equal((await measured(invalid)).exportAllowed, false);
+    const result = await measured(valid);
+    assert.equal(result.exportAllowed, true);
+    assert.deepEqual(result.design.layers[1].lines, valid);
+  }
+});
+
+test('A44 | 多份记录含在写或内容被改的标记时整批拒绝，原文件不动', async t => {
+  const { root, old, next } = await fixture(t);
+  interrupt(root, next, 'registered');
+  const bytes = serializeManifest(next.manifest);
+  const marker = (await readdir(root)).find(n => n.endsWith('.pending'));
+  const live = join(root, '.eyes-' + process.pid + '-' + digest(bytes) + '.pending');
+  await writeFile(live, bytes);
+  assert.equal((await savePortableProject(root, next)).code, 'EBUSY');
+  assert.deepEqual(await readFile(live), bytes);
+  await rm(live);
+  const invalid = join(root, '.eyes-2147483646-' + digest(bytes) + '.pending');
+  await writeFile(invalid, 'unrelated');
+  assert.equal((await savePortableProject(root, next)).code, 'transaction_mismatch');
+  assert.deepEqual(await readFile(join(root, marker)), bytes);
+  assert.equal(await readFile(invalid, 'utf8'), 'unrelated');
+  assert.equal((await openPortableProject(root)).manifestHash, old.manifestHash);
+});
+
+test('A44 | 清单残留 proof 单独核验，拒绝被改写的内容，恢复凭据后可导出', async t => {
+  const { root, old, next } = await fixture(t);
+  interrupt(root, next, 'writing_manifest');
+  const marker = (await readdir(root)).find(n => n.endsWith('.pending'));
+  const proof = join(root, marker + '.proof');
+  const receipt = await readFile(proof);
+  await rm(join(root, marker));
+  await writeFile(proof, 'foreign');
+  assert.equal((await savePortableProject(root, next)).code, 'transaction_mismatch');
+  assert.equal(await readFile(proof, 'utf8'), 'foreign');
+  await writeFile(proof, receipt);
+  await checkRetry(root, old, next);
+  assert.deepEqual(await exportPortableProject(root), serializeManifest(next.manifest));
 });

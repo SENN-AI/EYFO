@@ -55,7 +55,16 @@ const deferred = new Map<string, { head: string | null; files: Owned[] }>();
 // exact inode identities for another cleanup attempt by this utility process.
 async function cleanup(root: string, files: Owned[], expectedHead: string | null) {
   const remaining: Owned[] = [];
-  for (const file of files) {
+  // Preserve publication order among peers, then release their receipts.
+  // The on-disk intent outlives every failed rollback, even across restart.
+  const order = (file: Owned) => file.path.endsWith('.pending.proof') ? 3 :
+    transaction.test(file.path) ? 2 : file.path.endsWith('.proof') ? 1 : 0;
+  for (const file of [...files].sort((a, b) => order(a) - order(b))) {
+    if ((transaction.test(file.path) && remaining.length) ||
+        remaining.some(blocked => file.path === blocked.path + '.proof')) {
+      remaining.push(file);
+      continue;
+    }
     try {
       await removeOwned(root, file);
     } catch (error) {
@@ -192,25 +201,72 @@ async function head(root: string) {
   }
 }
 
-// A surviving transaction can only be resumed by the exact same snapshot.
-// Never reclaim a live writer, a different intent, or an unrelated entry.
-async function abandoned(root: string, bytes: Buffer) {
-  const entries = (await readdir(root)).filter(name => transaction.test(name));
-  if (!entries.length) return;
-  const [, pid, hash] = transaction.exec(entries[0])!;
-  check(entries.length === 1 && hash === digest(bytes), 'EBUSY');
-  try {
-    process.kill(Number(pid), 0);
-    throw new PortableError('EBUSY');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
-  }
-  const path = entries[0];
+// A stage may have been unlinked just before its proof became busy. Match
+// the complete canonical receipt to the requested snapshot before removal.
+// A detached proof never authorizes reusing a published file.
+async function orphanProof(root: string, path: string, manifest: Manifest, bytes: Buffer,
+  data: Map<string, Buffer>) {
   const stat = await lstat(await resolveFile(root, path), { bigint: true });
-  const existing = await readProjectFile(root, path);
-  const file = { path, dev: stat.dev, ino: stat.ino };
-  const result = await verifyStage(root, file, existing, new Map([['manifest.json', bytes]]));
-  return { ...file, ...result };
+  check(stat.size <= 2048n, 'transaction_mismatch');
+  const raw = await readProjectFile(root, path);
+  let record;
+  try {
+    record = JSON.parse(raw.toString('utf8'));
+  } catch {
+    throw new PortableError('transaction_mismatch');
+  }
+  check(typeof record?.dev === 'string' && /^\d{1,20}$/.test(record.dev) &&
+    typeof record.ino === 'string' && /^\d{1,20}$/.test(record.ino), 'transaction_mismatch');
+  const stage = { path: path.slice(0, -'.proof'.length), dev: BigInt(record.dev), ino: BigInt(record.ino) };
+  let destination = 'manifest.json';
+  let content = bytes;
+  if (stage.path.endsWith('.part')) {
+    const ref = filesOf(manifest).find(f => f.path === record.destination);
+    check(ref, 'transaction_mismatch');
+    destination = ref.path;
+    content = data.get(destination) ?? await readProjectFile(root, destination);
+    check(digest(content) === ref.sha256, 'transaction_mismatch');
+  }
+  check(raw.equals(receipt(stage, destination, content)), 'transaction_mismatch');
+  return { path, dev: stat.dev, ino: stat.ino };
+}
+
+// Multiple writers may have crashed at the same registration point. Require
+// every owner to be gone and every snapshot (including operationId) to match
+// before allowing any reuse. One live or conflicting record blocks the batch.
+async function abandoned(root: string, manifest: Manifest, bytes: Buffer, data: Map<string, Buffer>) {
+  const entries = new Set(await readdir(root));
+  const markers = new Set<string>();
+  const complete: string[] = [];
+  const files: Owned[] = [];
+  const expected = digest(bytes);
+  for (const path of entries) {
+    const stage = path.replace(/\.proof$/, '');
+    const marker = stage.replace(/\.part$/, '');
+    const match = transaction.exec(marker);
+    if (!match) continue;
+    const [, pid, hash] = match;
+    check(hash === expected, 'EBUSY');
+    try {
+      process.kill(Number(pid), 0);
+      throw new PortableError('EBUSY');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    }
+    if (path !== stage && !entries.has(stage)) {
+      files.push(await orphanProof(root, path, manifest, bytes, data));
+    }
+    if (path !== marker) continue;
+    const stat = await lstat(await resolveFile(root, path), { bigint: true });
+    const file = { path, dev: stat.dev, ino: stat.ino };
+    const result = await verifyStage(root, file, await readProjectFile(root, path),
+      new Map([['manifest.json', bytes]]));
+    markers.add(path);
+    files.push(file);
+    if (result.proof) files.push(result.proof);
+    if (result.complete) complete.push(path);
+  }
+  return { markers, complete, files };
 }
 
 async function write(root: string, save: Save, restore: boolean) {
@@ -250,10 +306,9 @@ async function commit(base: string, save: Save, restore: boolean) {
   } else if (!restore) {
     check(m.versions.length === 1 && m.versions[0].versionId === m.currentVersionId, 'invalid_initial_version');
   }
-  const prior = await abandoned(base, bytes);
-  const priorFiles = prior ? [prior, ...(prior.proof ? [prior.proof] : [])] : [];
   if (committed) {
-    check(await cleanup(base, priorFiles, current), 'EBUSY');
+    const prior = await abandoned(base, m, bytes, new Map());
+    check(await cleanup(base, prior.files, current), 'EBUSY');
     return { ok: true, head: current, added: false } as const;
   }
   check(current === save.expectedHead, 'stale_head');
@@ -267,6 +322,7 @@ async function commit(base: string, save: Save, restore: boolean) {
     await verifyFile(m, ref, copy);
     data.set(ref.path, copy);
   }
+  const prior = await abandoned(base, m, bytes, data);
   const pending = '.eyes-' + process.pid + '-' + digest(bytes) + '.pending';
   const owned: Owned[] = [];
   const staged: Owned[] = [];
@@ -274,11 +330,11 @@ async function commit(base: string, save: Save, restore: boolean) {
     save.checkpoint?.('begin');
     await create(base, pending, 'manifest.json', bytes, staged, () => save.checkpoint?.('writing_manifest'));
     const entries = await directoryEntries(base);
-    check(entries.every(name => !transaction.test(name) || name === pending || name === prior?.path), 'EBUSY');
+    check(entries.every(name => !transaction.test(name) || name === pending || prior.markers.has(name)), 'EBUSY');
     check(await head(base) === current, 'stale_head');
-    if (prior?.complete) await reclaimPart(base, prior.path, data);
+    for (const marker of prior.complete) await reclaimPart(base, marker, data);
     for (const [path, content] of data) {
-      if (prior?.complete && entries.includes(path)) {
+      if (prior.complete.length && entries.includes(path)) {
         check((await readProjectFile(base, path)).equals(content), 'path_collision');
         continue;
       }
@@ -302,7 +358,7 @@ async function commit(base: string, save: Save, restore: boolean) {
   }
   // The prior marker authorizes reuse of files from an interrupted attempt.
   // Retain it through rename failure. Cleanup after commit must never undo it.
-  const clean = await cleanup(base, priorFiles, digest(bytes));
+  const clean = await cleanup(base, prior.files, digest(bytes));
   return { ok: true, head: digest(bytes), added: true, ...(!clean && { cleanupPending: true }) } as const;
 }
 

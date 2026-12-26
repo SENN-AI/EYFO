@@ -44,7 +44,7 @@ function scanString(value: string) {
   // Free text is inert copy, never an envelope for serialized objects or
   // arrays. Reject path starts even inside punctuation and Unicode brackets.
   const structure = /[{\[]\s*(?:["'{\[]|true\b|false\b|null\b|-?\d+\s*,)|["'][^"'\r\n]+["']\s*:/;
-  const localPath = /\\|(?:^|[^\p{L}\p{N}])\/|[a-z]:\/|\/(?:Users|home|tmp|opt|usr|var|etc|Applications|Volumes)\/|(?:file|https?|data):|%2f|%5c|[\x00-\x08\x0b\x0c\x0e-\x1f]/iu;
+  const localPath = /\\|(?:^|[^a-zA-Z0-9])\/|[a-z]:\/|\/(?:bin|sbin|usr|etc|var|opt|tmp|Users|home|root|Applications|Library|System|Volumes)\/|(?:file|https?|data):|%2f|%5c|[\x00-\x08\x0b\x0c\x0e-\x1f]/iu;
   check(!secret.test(normalized) && !structure.test(normalized) && !localPath.test(normalized), 'private_data');
 }
 
