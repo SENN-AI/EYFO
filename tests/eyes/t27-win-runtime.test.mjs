@@ -289,7 +289,7 @@ test('Forge and development lookup reject redirected source directories, hard li
     return module.exports
   }
   const dev = platform(process, {}, join(root, 'dist-electron'))
-  assert.equal(load().packagerConfig.extraResource[0], fonts)
+  assert.equal(load().packagerConfig.extraResource, undefined)
   assert.equal(dev.bundledFontDir(), fonts)
   for (const directory of [assets, fonts]) {
     const target = join(root, 'alternate')
@@ -314,6 +314,48 @@ test('Forge and development lookup reject redirected source directories, hard li
     await writeFile(file, bytes)
   }
   assert.equal(dev.bundledFontDir(), fonts)
+})
+
+test('Forge stages only verified bytes after the source directory is replaced', async t => {
+  const { root } = await fixture(t)
+  const source = join(root, 'assets', 'fonts')
+  const original = join(root, 'original')
+  await cp(bundledFontDir(), source, { recursive: true })
+  const module = {}
+  runInNewContext(await readFile(resolve('forge.config.cjs'), 'utf8'), { module, require, __dirname: root })
+  const config = module.exports
+  assert.equal(config.packagerConfig.extraResource, undefined)
+  assert.equal(config.packagerConfig.ignore('/assets'), true)
+  assert.equal(config.packagerConfig.ignore('/assets/fonts/unexpected.txt'), true)
+
+  await rename(source, original)
+  await mkdir(source)
+  const names = ['LICENSE.txt', 'NotoSansSC-EYES.ttf', 'coverage.txt']
+  for (const name of [...names, 'unexpected.txt']) await writeFile(join(source, name), 'unverified')
+
+  for (const target of ['darwin', 'win32']) {
+    const build = join(root, target)
+    const resources = target === 'darwin' ? join(build, 'Electron.app', 'Contents', 'Resources') : join(build, 'resources')
+    const fonts = join(resources, 'fonts')
+    await mkdir(resources, { recursive: true })
+    const stage = () => config.hooks.packageAfterExtract(config, build, '45.8.2', target)
+    await stage()
+    assert.deepEqual((await readdir(fonts)).sort(), names)
+    for (const name of names) {
+      assert.deepEqual(await readFile(join(fonts, name)), await readFile(join(original, name)))
+    }
+    await assert.rejects(stage, { code: 'EEXIST' })
+    if (target === 'darwin') await rename(join(build, 'Electron.app'), join(build, 'EYES.app'))
+    await config.hooks.postPackage(config, { platform: target, outputPaths: [build] })
+  }
+
+  const unsafe = join(root, 'redirected')
+  const outside = join(root, 'outside')
+  await mkdir(unsafe)
+  await mkdir(outside)
+  await symlink(outside, join(unsafe, 'resources'), 'junction')
+  await assert.rejects(config.hooks.packageAfterExtract(config, unsafe, '45.8.2', 'win32'), /Unsafe font directory/)
+  assert.deepEqual(await readdir(outside), [])
 })
 
 test('postPackage and packaged lookup independently reject replaced resources after copying', async t => {

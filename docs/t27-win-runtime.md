@@ -1,6 +1,6 @@
 # T27 · Windows x64 运行时与双端中文字体
 
-基线为 `SENN-AI/m1-wave2-integrate` 的 `f728c41`，本分支为 `SENN-AI/t27-win-runtime`。2026-12-27 在 Mac arm64 上完成针对 `3c05608` 初审意见的离线复验。Windows 原生分支、打包运行和真实账号仍待分端验证。本次线上模型调用、登录触发和扣费请求均为 0。
+基线为 `SENN-AI/m1-wave2-integrate` 的 `f728c41`，本分支为 `SENN-AI/t27-win-runtime`。2026-12-27 在 Mac arm64 上完成针对 `3c05608` 初审与 `d182a26` 复审意见的离线复验。Windows 原生分支、打包运行和真实账号仍待分端验证。本次线上模型调用、登录触发和扣费请求均为 0。
 
 ## 发现和执行
 
@@ -12,7 +12,9 @@
 
 ## 字体
 
-[Forge](../forge.config.cjs) 从仓库根逐级检查 `assets/fonts`，拒绝目录链接、重定向、额外文件、非普通文件和多硬链接。三份资源均按下表固定 SHA-256 校验原始字节，文本不转换换行符。复制后 `postPackage` 再从每个成品根逐级检查目录、文件、单链接和摘要，任何不符均使打包命令失败。Mac 位置为 `EYES.app/Contents/Resources/fonts`，Windows 为 `EYES-win32-x64/resources/fonts`。
+[Forge](../forge.config.cjs) 从仓库根逐级检查 `assets/fonts`，拒绝目录链接、重定向、额外文件、非普通文件和多硬链接。三份资源均按下表固定 SHA-256 校验原始字节，文本不转换换行符。配置加载时从已核对文件标识的句柄读取三份 Buffer，校验后仅在内存保留。
+
+`packageAfterExtract` 在签名前逐级检查目标目录，新建 `fonts`，按白名单以 `wx` 独占写入已验字节，不向 `extraResource` 传入源码路径。Mac 模板的 `Electron.app` 随后由打包器改名。`postPackage` 再从每个成品根逐级检查目录、文件、单链接和摘要，任何不符均使打包命令失败。Mac 位置为 `EYES.app/Contents/Resources/fonts`，Windows 为 `EYES-win32-x64/resources/fonts`。
 
 平台函数 `bundledFontDir()` 从模块位置解析源码、开发构建或 ASAR 外的目录，每次调用都独立检查路径、链接、文件集合和三份固定摘要。后续桌面海报调用方可传入 `{ fontDirectory: bundledFontDir() }`。本轮未新增海报路由。检查重打包后的 main、service 和 preload，三者都未包含该字体摘要，当前入口尚未调用此函数。Mac 包内实测覆盖资源复制、打包后校验和 Node 直接读取，运行时定位函数由源码与 CJS 隔离夹具覆盖。
 
@@ -36,17 +38,19 @@ Node 24.24.0、npm 11.21.3、Electron 45.8.2、sharp 0.34.5。以下命令全部
 | `TMPDIR="$(getconf DARWIN_USER_TEMP_DIR)" npm run eyes:t04:test` | 20/20，含本机签名 CLI 的版本和帮助查询、进程回收 |
 | `TMPDIR="$(getconf DARWIN_USER_TEMP_DIR)" npm run eyes:t05:offline:test` | 17/17，隔离协议与候选回执 |
 | `npm run eyes:t12:a21:test` | 54/54 |
-| `npm run eyes:t27:runtime:test` | 7/7，Mac 原生及 Windows 隔离接口、双工具缓存、零提交、身份异常、字体来源及成品替换、中文渲染 |
+| `npm run eyes:t27:runtime:test` | 8/8，Mac 原生及 Windows 隔离接口、双工具缓存、零提交、身份异常、字体来源及成品替换、中文渲染 |
 | `npm run eyes:t10:test` | 6/6 |
-| `npm run eyes:t27:test` | 15/15，含本次运行时测试 |
+| `npm run eyes:t27:test` | 16/16，含本次运行时测试 |
 
 在 `3c05608` 的临时资源副本上复现了三种误放行，包括 `assets` 目录链接、字体硬链接和许可证篡改。修复后，同类反例在 Forge 与路径函数检查中均被拒绝。复测还覆盖了 `assets/fonts` 目录链接、逐一替换三份文件、包内追加换行和打包后硬链接。所有目录与文件替换均限于隔离副本。
+
+在 `d182a26` 的隔离副本中，校验后替换源目录会让旧的递归复制带入额外文件，直到成品检查才报错。新增反例在加载后替换整个源目录，篡改全部三份文件并新增第四份文件。Mac 和 Windows 目录夹具均只收到原始三份已验字节，重复写入与目录重定向均被阻断。保留本工作树的 `out/EYES-darwin-arm64/EYES.app` 供复审。
 
 ## Windows 待验
 
 - 现有 CI 的 `eyes:t27:test` 通配符覆盖[新增测试](../tests/eyes/t27-win-runtime.test.mjs)。Windows x64 分支读取本机指纹，为 `codex.exe` 和 `agy.exe` 分别编译隔离桩，显式绑定各自路径，不依赖预装入口。断言两者各自只有一次单参数 `--version`、缓存身份匹配且无已验证能力、无提交台账或请求占用文件，关闭后拒绝准备。Mac 上仅 Windows 隔离接口执行过，未实测 Windows 注册表、ACL、Job Object 或编译器。
 - `npm run desktop:package:win` 后运行 `npm run eyes:t25:test`。[打包测试](../tests/eyes/t25-win-packaged.test.mjs) 追加资源校验，并由外部夹具在干净 CI 环境启动原包 utility，请求 `tools` 前确认尚未创建发现目录。在无 CLI 的 CI 镜像上，要求返回空列表、产生两份独立的新缓存且身份为空、能力为空。禁止出现 `receipts.v1.jsonl`、提交占用文件和残留任务目录，同时核验正常退出和安装清单不变。Mac 已检查测试及内嵌夹具语法。
-- Windows 实际登录布局、真实模型读图、生图、回看及跨端联验未执行。本轮修复待主控安排第二次独立安全复审。
+- Windows 实际登录布局、真实模型读图、生图、回看及跨端联验未执行。本轮打包修复待主控安排独立复核。
 
 ## 后续桌面接入建议（P2，未在本轮改动）
 
