@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import { chmodSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { chmod, link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -6,7 +9,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import sharp from 'sharp';
 import { checkFonts, defaultFont } from '../../server/eyes/portable/font-guard.ts';
-import { distinctPaths, fileName, portablePath, readProjectFile, resolveFile } from '../../server/eyes/portable/path-guard.ts';
+import { distinctPaths, fileName, portablePath, projectRoot, readProjectFile, resolveFile } from '../../server/eyes/portable/path-guard.ts';
 import {
   digest, exportPortableProject, filesOf, loadManifest, openPortableProject, serializeManifest,
 } from '../../server/eyes/portable/project-contract.ts';
@@ -108,8 +111,9 @@ test('A42 | 深层隐私、请求、重复键、附加字段、引用和指纹�
     'access_token', 'sessionId', 'credentials', 'Authorization', 'prompt', 'args', 'cache', 'account']) {
     const bad = structuredClone(m);
     bad.versions[0].template[key] = { nested: ['fixture'] };
-    assert.throws(() => serializeManifest(bad));
-    assert.throws(() => loadManifest(json(bad)));
+    const code = ['args', 'cache'].includes(key) ? 'invalid_manifest' : 'private_data';
+    assert.throws(() => serializeManifest(bad), { code });
+    assert.throws(() => loadManifest(json(bad)), { code });
   }
   for (const name of ['图 /Users/mock/key', 'C:\\app\\bin', '\\\\host\\name', 'Bearer fake-test-only',
     'token=fixture', 'file:///tmp/a', 'sk-fake-example-only', '/usr/local/bin/cli', 'D:/images']) {
@@ -133,7 +137,7 @@ test('A42 | 异机导入剥离未结任务，历史仅摘要，零外发，额�
   const { root, old } = await fixture(t);
   assert.deepEqual(await exportPortableProject(root), serializeManifest(old.manifest));
   const dirty = { ...old.manifest, pendingTasks: [{ id: 'queued' }], externalInstructions: ['resume'], unsettledRuns: ['run'] };
-  assert.throws(() => serializeManifest(dirty));
+  assert.throws(() => serializeManifest(dirty), { code: 'invalid_manifest' });
   await writeFile(join(root, 'manifest.json'), json(dirty));
   await mkdir(join(root, 'cache'));
   await writeFile(join(root, 'cache', 'extra.json'), json({ token: 'fake' }));
@@ -195,6 +199,7 @@ for (const artifactKind of ['poster', 'infographic']) {
       const result = await checkFonts(input, { ...choice, measure: async item =>
         ({ ...await measure(item), bounds: { ...measuredBounds, width } }) });
       assert.equal(result.exportAllowed, false);
+      assert.equal(result.code, width > 0 ? 'geometry_overflow' : 'missing_font_export_blocked');
     }
     const overlap = structuredClone(input);
     overlap.layers.push({ ...overlap.layers[1], id: 'second' });
@@ -237,20 +242,24 @@ for (const [code, phase] of [
   });
 }
 
+function interrupt(root, next, phase) {
+  const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import { savePortableProject } from './server/eyes/portable/safe-store.ts';
+    const { root, phase, manifest, expectedHead, entries } = JSON.parse(process.argv[1]);
+    const files = new Map(entries.map(([path, bytes]) => [path, Buffer.from(bytes, 'base64')]));
+    await savePortableProject(root, { manifest, expectedHead, files, checkpoint(stage) {
+      if (stage === phase) process.exit(71);
+    } });
+    process.exit(72);
+  `, JSON.stringify({ ...next, root, phase, entries: [...next.files].map(([p, b]) => [p, b.toString('base64')]) })],
+  { encoding: 'utf8', timeout: 30000 });
+  assert.equal(child.status, 71, child.stderr);
+}
+
 for (const phase of ['writing_manifest', 'writing_file', 'linked', 'registered', 'before_commit']) {
   test('A44 | 子进程中断 ' + phase + ' 后离线重开并重试', async t => {
     const { root, old, next } = await fixture(t);
-    const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
-      import { savePortableProject } from './server/eyes/portable/safe-store.ts';
-      const { root, phase, manifest, expectedHead, entries } = JSON.parse(process.argv[1]);
-      const files = new Map(entries.map(([path, bytes]) => [path, Buffer.from(bytes, 'base64')]));
-      await savePortableProject(root, { manifest, expectedHead, files, checkpoint(stage) {
-        if (stage === phase) process.exit(71);
-      } });
-      process.exit(72);
-    `, JSON.stringify({ ...next, root, phase, entries: [...next.files].map(([p, b]) => [p, b.toString('base64')]) })],
-    { encoding: 'utf8', timeout: 30000 });
-    assert.equal(child.status, 71, child.stderr);
+    interrupt(root, next, phase);
     const reopened = await openPortableProject(root);
     assert.equal(reopened.manifestHash, old.manifestHash);
     assert.deepEqual(reopened.manifest, old.manifest);
@@ -299,11 +308,15 @@ test('A44 | 两个写入者竞争同一版本槽位，不覆盖获胜版本', as
   const second = snapshot(old);
   second.manifest.versions[1].operationId = 'another-operation';
   const results = await Promise.all([savePortableProject(root, next), savePortableProject(root, second)]);
-  assert.ok(results.filter(r => r.ok).length <= 1);
+  assert.equal(results.filter(r => r.ok).length, 1);
   const opened = await openPortableProject(root);
   const winner = results.findIndex(r => r.ok);
   assert.deepEqual(opened.manifest, winner < 0 ? old.manifest : [next, second][winner].manifest);
   assert.deepEqual(opened.issues, []);
+  for (const result of results.filter(r => !r.ok)) {
+    assert.equal(result.code, 'EBUSY');
+  }
+  await checkRetry(root, opened, snapshot(opened));
 });
 
 test('A44 | 即使存在匹配的中断标记，也不能覆盖同名且内容恰为前缀的伴随文件', async t => {
@@ -314,7 +327,7 @@ test('A44 | 即使存在匹配的中断标记，也不能覆盖同名且内容�
   const target = join(root, next.manifest.versions[1].preview.path);
   const prefix = png.subarray(0, 12);
   await writeFile(target, prefix);
-  assert.equal((await savePortableProject(root, next)).ok, false);
+  assert.equal((await savePortableProject(root, next)).code, 'path_collision');
   assert.deepEqual(await readFile(target), prefix);
   assert.equal((await openPortableProject(root)).manifestHash, old.manifestHash);
 });
@@ -351,4 +364,253 @@ test('A43 | 重测失败、不同换行和画布越界均阻断', async () => {
   const clipped = structuredClone(design);
   clipped.layers[1].bounds.x = -1;
   assert.equal((await checkFonts(clipped, env)).code, 'geometry_overflow');
+});
+
+// Inject at the actual syscall boundary. Restore built-in bindings even when an assertion fails.
+async function fault(method, match, code, run) {
+  const original = fs[method];
+  let calls = 0;
+  fs[method] = async (...args) => {
+    if (match(...args)) {
+      calls++;
+      throw Object.assign(Error('injected ' + method), { code });
+    }
+    return original(...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    await run();
+    assert.ok(calls > 0, method + ' fault was not reached');
+  } finally {
+    fs[method] = original;
+    syncBuiltinESMExports();
+  }
+}
+
+test('A44 | 登记中断后重试，替换清单 EBUSY，再次重试只增一版', async t => {
+  const { root, old, next } = await fixture(t);
+  interrupt(root, next, 'registered');
+  const before = (await readdir(root)).sort();
+  await fault('rename', (_, to) => to.endsWith('manifest.json'), 'EBUSY', async () => {
+    assert.equal((await savePortableProject(root, next)).code, 'EBUSY');
+  });
+  assert.deepEqual((await readdir(root)).sort(), before);
+  assert.equal((await openPortableProject(root)).manifestHash, old.manifestHash);
+  await checkRetry(root, old, next);
+});
+
+test('A44 | 临时硬链接 unlink 被占用，仍逐项回滚，解除后同进程重试', async t => {
+  const { root, old, next } = await fixture(t);
+  let linked = 0;
+  await fault('unlink', path => path.endsWith('.part') && linked === 2, 'EPERM', async () => {
+    const result = await savePortableProject(root, { ...next, checkpoint(stage) {
+      if (stage === 'linked') linked++;
+    } });
+    assert.equal(result.code, 'EPERM');
+  });
+  const entries = await readdir(root);
+  for (const path of next.files.keys()) assert.equal(entries.includes(path), false);
+  assert.equal((await openPortableProject(root)).manifestHash, old.manifestHash);
+  await checkRetry(root, old, next);
+});
+
+test('A44 | 真实目录权限在切换前收紧，恢复后可在原进程重试', async t => {
+  const { root, old, next } = await fixture(t);
+  if (process.platform !== 'win32' && process.getuid() !== 0) {
+    const rename = fs.rename;
+    let failure;
+    fs.rename = async (from, to) => {
+      chmodSync(root, 0o555);
+      try {
+        return await rename(from, to);
+      } catch (error) {
+        failure = error.code;
+        throw error;
+      }
+    };
+    syncBuiltinESMExports();
+    try {
+      const result = await savePortableProject(root, next);
+      assert.equal(failure, 'EACCES');
+      assert.equal(result.code, 'EACCES');
+      assert.equal((await openPortableProject(root)).manifestHash, old.manifestHash);
+    } finally {
+      fs.rename = rename;
+      syncBuiltinESMExports();
+      await chmod(root, 0o755);
+    }
+  } else {
+    await fault('rename', () => true, 'EPERM', async () => {
+      assert.equal((await savePortableProject(root, next)).code, 'EPERM');
+    });
+  }
+  await checkRetry(root, old, next);
+});
+
+test('A42 | 嵌套 JSON 与括号内绝对路径不能夹带在合法显示字段、图层或行中', async t => {
+  const { root } = await sandbox(t);
+  for (const value of ['{"model":"m","input":"hi"}', '{"account":"fixture","argv":["x"]}',
+    '文案 [{"model":"m","input":"hi"}] 结束', '路径[/etc/eyes.conf]', '路径【/custom/file】']) {
+    const m = snapshot().manifest;
+    m.board.name = value;
+    assert.throws(() => serializeManifest(m), { code: 'private_data' });
+    assert.throws(() => loadManifest(json(m)), { code: 'private_data' });
+    const d = structuredClone(design);
+    d.layers[1].lines = [value];
+    assert.equal((await savePortableProject(root, snapshot(null, d))).code, 'private_data');
+  }
+});
+
+test('A21 | 未知新版预览结构不兼容时只读无预览', async t => {
+  const { root, next } = await fixture(t);
+  const bytes = json({ schemaVersion: 8, futureArtboards: [{ id: 'test' }] });
+  await writeFile(join(root, 'manifest.json'), bytes);
+  const opened = await openPortableProject(root);
+  assert.equal(opened.readOnly, true);
+  assert.equal(opened.offline, true);
+  assert.equal(opened.code, 'read_only_no_preview');
+  assert.equal('previewBytes' in opened, false);
+  assert.equal('manifest' in opened, false);
+  assert.equal((await savePortableProject(root, next)).code, 'read_only_schema');
+  assert.deepEqual(await readFile(join(root, 'manifest.json')), bytes);
+});
+
+test('A42 | UNC、设备路径、尾随点链接形态在文件系统访问前拒绝', async t => {
+  const { root, other } = await sandbox(t);
+  const redirect = join(root, 'redirect');
+  await symlink(other, redirect, 'junction');
+  const original = fs.lstat;
+  let calls = 0;
+  fs.lstat = async () => { calls++; throw Error('unexpected filesystem access'); };
+  syncBuiltinESMExports();
+  try {
+    for (const path of ['\\\\host\\share', '//host/share', '\\\\?\\C:\\test', '\\\\.\\pipe\\test',
+      '//?/C:/test', '/\\host/share', redirect + '/.', redirect + '/./', redirect + '\\.', redirect + '/']) {
+      await assert.rejects(projectRoot(path), { code: 'invalid_root' });
+    }
+    assert.equal(calls, 0);
+  } finally {
+    fs.lstat = original;
+    syncBuiltinESMExports();
+  }
+});
+
+test('A42 | 首存与重开统一拒绝额外保留名，普通伴随文件保留', async t => {
+  const { root } = await sandbox(t);
+  const bad = 'CON.txt';
+  if (process.platform !== 'win32') {
+    await writeFile(join(root, bad), 'keep');
+    assert.equal((await savePortableProject(root, snapshot())).code, 'reserved_device');
+    assert.deepEqual(await readdir(root), [bad]);
+    assert.equal(await readFile(join(root, bad), 'utf8'), 'keep');
+    await rm(join(root, bad));
+  } else {
+    // NTFS cannot create the fixture through normal Win32 file APIs.
+    assert.throws(() => distinctPaths(['manifest.json', bad]), { code: 'reserved_device' });
+  }
+  await writeFile(join(root, 'other-app.bin'), 'keep');
+  assert.equal((await savePortableProject(root, snapshot())).ok, true);
+  assert.deepEqual((await openPortableProject(root)).issues, ['unexpected_entry']);
+  assert.equal(await readFile(join(root, 'other-app.bin'), 'utf8'), 'keep');
+  if (process.platform !== 'win32') {
+    await writeFile(join(root, bad), 'keep');
+    await assert.rejects(openPortableProject(root), { code: 'reserved_device' });
+  }
+});
+
+for (const kind of ['pending-prefix', 'part-prefix', 'same-size-pair', 'changed-receipt']) {
+  test('A44 | 不认领未核验遗留文件 ' + kind, async t => {
+    const { root, old, next } = await fixture(t);
+    const manifest = serializeManifest(next.manifest);
+    let marker = '.eyes-2147483646-' + digest(manifest) + '.pending';
+    if (kind === 'changed-receipt') {
+      interrupt(root, next, 'writing_file');
+      marker = (await readdir(root)).find(n => n.endsWith('.pending'));
+      await writeFile(join(root, marker + '.part.proof'), 'foreign');
+    } else {
+      await writeFile(join(root, marker), kind === 'pending-prefix' ? manifest.subarray(0, manifest.length >> 1) : manifest);
+      const part = join(root, marker + '.part');
+      if (kind === 'part-prefix') await writeFile(part, png.subarray(0, png.length >> 1));
+      if (kind === 'same-size-pair') {
+        await writeFile(part, Buffer.alloc(png.length, 1));
+        await link(part, join(root, next.manifest.versions[1].preview.path));
+      }
+    }
+    const listing = async () => Promise.all((await readdir(root)).sort().map(async path => {
+      const full = join(root, path);
+      return [path, digest(await readFile(full)), (await fs.lstat(full)).nlink];
+    }));
+    const before = await listing();
+    assert.equal((await savePortableProject(root, next)).code, 'transaction_mismatch');
+    assert.deepEqual(await listing(), before);
+    assert.equal((await openPortableProject(root)).manifestHash, old.manifestHash);
+  });
+}
+
+test('A44 | 提交后旧标记清理受阻不得回滚已提交版本', async t => {
+  const { root, old, next } = await fixture(t);
+  interrupt(root, next, 'registered');
+  const prior = (await readdir(root)).find(n => n.endsWith('.pending'));
+  await fault('unlink', name => name.endsWith(prior), 'EPERM', async () => {
+    const result = await savePortableProject(root, next);
+    assert.equal(result.ok, true);
+    assert.equal(result.cleanupPending, true);
+    assert.equal(result.added, true);
+    assert.deepEqual((await openPortableProject(root)).manifest, next.manifest);
+  });
+  const retry = await savePortableProject(root, next);
+  assert.equal(retry.added, false);
+  const opened = await openPortableProject(root);
+  assert.deepEqual(opened.issues, []);
+  assert.equal(opened.manifest.versions.length, old.manifest.versions.length + 1);
+});
+
+test('A43 | sharp 实测不同字宽，替代字体重新换行且无法读取旧测量结果', async () => {
+  const sample = 'iiii iiii';
+  const glyphs = async (family, value) => {
+    const { width, height } = await sharp({ text: { text: value, font: family + ' 18' } }).metadata();
+    return { width, height };
+  };
+  const faces = await Promise.all(['sans', 'monospace', 'serif', 'Arial', 'Courier New'].map(async family =>
+    ({ face: { family, weight: 400, sha256: digest(family) }, ...await glyphs(family, sample) })));
+  faces.sort((a, b) => a.width - b.width);
+  const narrow = faces[0];
+  const wide = faces.at(-1);
+  assert.ok(narrow.width < wide.width);
+  const input = structuredClone(design);
+  const title = input.layers[1];
+  const half = await glyphs(wide.face.family, 'iiii');
+  const width = Math.max(narrow.width, half.width);
+  assert.ok(width < wide.width);
+  Object.assign(title, { text: sample, size: 18, font: narrow.face, lines: [sample],
+    bounds: { x: 0, y: 0, width, height: 90 },
+    measuredBounds: { x: 0, y: 0, width: narrow.width, height: narrow.height } });
+  const seen = [];
+  const measureLive = async item => {
+    seen.push(Object.keys(item));
+    const full = await glyphs(item.font.family, item.text);
+    const lines = full.width <= item.bounds.width ? [item.text] : ['iiii ', 'iiii'];
+    const metrics = await Promise.all(lines.map(line => glyphs(item.font.family, line.trimEnd())));
+    return { fontsReady: true, face: item.font, lines, bounds: {
+      x: 0, y: 0, width: Math.max(...metrics.map(m => m.width)), height: metrics.reduce((n, m) => n + m.height, 0),
+    } };
+  };
+  const original = await checkFonts(input, { available: [narrow.face], measure: measureLive });
+  assert.equal(original.exportAllowed, true);
+  const env = { available: [wide.face], measure: measureLive, substitutions: [
+    { layerId: title.id, original: narrow.face, replacement: wide.face, confirmed: true },
+  ] };
+  const changed = await checkFonts(input, env);
+  assert.equal(changed.exportAllowed, true);
+  assert.deepEqual(changed.design.layers[1].lines, ['iiii ', 'iiii']);
+  assert.equal(changed.design.layers[1].measuredBounds.height, 2 * half.height);
+  assert.notDeepEqual(changed.design.layers[1].measuredBounds, title.measuredBounds);
+  assert.deepEqual(title.lines, [sample]);
+  title.bounds.height = 2 * half.height - 1;
+  assert.equal((await checkFonts(input, env)).code, 'geometry_overflow');
+  assert.equal(seen.length, 3);
+  for (const keys of seen) {
+    assert.ok(!keys.includes('lines'));
+    assert.ok(!keys.includes('measuredBounds'));
+  }
 });

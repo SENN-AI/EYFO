@@ -62,7 +62,10 @@ export function distinctPaths(paths: string[]) {
 // The caller selects the root locally. Resolve OS aliases above it (e.g. macOS /var)
 // once, then reject links at the root and at every project component.
 export async function projectRoot(root: string) {
-  check(isAbsolute(root), 'invalid_root');
+  // lstat('link/.') and lstat('link/') may follow the final link. Never
+  // probe a UNC share or Win32 device while deciding whether it is local.
+  check(typeof root === 'string' && !/^[\\/]{2}|^\\|(?:^|[\\/])\.{1,2}(?:[\\/]|$)|[\\/]$|\0/.test(root)
+    && isAbsolute(root), 'invalid_root');
   const stat = await lstat(root);
   check(!stat.isSymbolicLink() && stat.isDirectory(), 'unsafe_root');
   const canonical = await realpath(root);

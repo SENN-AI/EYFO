@@ -3,7 +3,7 @@ import { readdir } from 'node:fs/promises';
 import sharp from 'sharp';
 import { z } from 'zod';
 import { designSchema, hash, id } from './font-guard';
-import { check, distinctPaths, fileName, portablePath, PortableError, projectRoot, readProjectFile } from './path-guard';
+import { check, distinctPaths, fileName, PortableError, projectRoot, readProjectFile } from './path-guard';
 
 const name = z.string().min(1).max(512);
 const fileRef = z.strictObject({ path: name, sha256: hash });
@@ -41,8 +41,11 @@ const secret = /(?:bearer|basic)\s+\S+|(?:token|password|secret|api[ _-]?key|coo
 
 function scanString(value: string) {
   const normalized = value.normalize('NFKC');
-  check(!secret.test(normalized) && !/\\|(?:^|[\s="'(：:])\/|[a-z]:\/|\/(?:Users|home|tmp|opt|usr|var|Applications|Volumes)\/|(?:file|https?|data):|%2f|%5c|[\x00-\x08\x0b\x0c\x0e-\x1f]/i.test(normalized),
-    'private_data');
+  // Free text is inert copy, never an envelope for serialized objects or
+  // arrays. Reject path starts even inside punctuation and Unicode brackets.
+  const structure = /[{\[]\s*(?:["'{\[]|true\b|false\b|null\b|-?\d+\s*,)|["'][^"'\r\n]+["']\s*:/;
+  const localPath = /\\|(?:^|[^\p{L}\p{N}])\/|[a-z]:\/|\/(?:Users|home|tmp|opt|usr|var|etc|Applications|Volumes)\/|(?:file|https?|data):|%2f|%5c|[\x00-\x08\x0b\x0c\x0e-\x1f]/iu;
+  check(!secret.test(normalized) && !structure.test(normalized) && !localPath.test(normalized), 'private_data');
 }
 
 function scan(value: unknown, depth = 0) {
@@ -126,13 +129,19 @@ const future = z.object({
 
 export function loadManifest(bytes: Buffer) {
   const value = parseDocument(bytes);
-  const next = future.safeParse(value);
-  if (next.success) {
-    const { currentVersionId, versions, schemaVersion, projectId } = next.data;
-    unique(versions.map(v => v.versionId));
-    const preview = versions.find(v => v.versionId === currentVersionId)?.preview;
-    check(preview && portablePath(preview.path) === fileName('preview', currentVersionId), 'invalid_preview');
-    return { offline: true, readOnly: true, schemaVersion, projectId, currentVersionId, preview } as const;
+  const header = z.object({ schemaVersion: z.int().gt(1) }).safeParse(value);
+  if (header.success) {
+    const readOnly = { offline: true, readOnly: true, schemaVersion: header.data.schemaVersion } as const;
+    const next = future.safeParse(value);
+    if (next.success) {
+      const { currentVersionId, versions, projectId } = next.data;
+      const matches = versions.filter(v => v.versionId === currentVersionId);
+      const distinct = new Set(versions.map(v => v.versionId)).size === versions.length;
+      if (distinct && matches.length === 1 && matches[0].preview.path === fileName('preview', currentVersionId)) {
+        return { ...readOnly, projectId, currentVersionId, preview: matches[0].preview } as const;
+      }
+    }
+    return { ...readOnly, code: 'read_only_no_preview' } as const;
   }
   check(value && typeof value === 'object' && !Array.isArray(value), 'invalid_manifest');
   const { pendingTasks, externalInstructions, unsettledRuns, ...rest } = value as Record<string, unknown>;
@@ -210,14 +219,20 @@ export async function verifyFile(m: Manifest, ref: FileRef, bytes: Buffer) {
 
 // The portable directory is deliberately flat. Any extra entry, including a
 // subdirectory, quarantines the whole extra subtree without following links.
+export async function directoryEntries(base: string) {
+  const entries = await readdir(await projectRoot(base));
+  distinctPaths(entries);
+  return entries;
+}
+
 export async function openPortableProject(root: string) {
   const base = await projectRoot(root);
   const bytes = await readProjectFile(base, 'manifest.json');
   const opened = loadManifest(bytes);
-  const entries = await readdir(base);
-  distinctPaths(entries);
+  const entries = await directoryEntries(base);
   const issues = new Set<string>();
   if (opened.readOnly) {
+    if ('code' in opened) return { ...opened, issues: ['newer_schema', opened.code] };
     const preview = await readProjectFile(base, opened.preview.path);
     check(digest(preview) === opened.preview.sha256, 'fingerprint_mismatch');
     await verifyRaster(preview, true);

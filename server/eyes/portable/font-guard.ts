@@ -44,13 +44,13 @@ export const designSchema = z.strictObject({
 export type Design = z.infer<typeof designSchema>;
 type Face = z.infer<typeof font>;
 type Bounds = z.infer<typeof rect>;
-type Text = z.infer<typeof text>;
+type MeasurementInput = Omit<z.infer<typeof text>, 'lines' | 'measuredBounds'>;
 type Measurement = { fontsReady: true; face: Face; bounds: Bounds; lines: string[] };
 export interface FontEnvironment {
   available: Face[];
   // Local confirmation and live DOM measurement are never deserialized from a project.
   substitutions?: { layerId: string; original: Face; replacement: Face; confirmed: true }[];
-  measure?: (layer: Text, canvas: Design['canvas']) => Promise<Measurement>;
+  measure?: (layer: MeasurementInput, canvas: Design['canvas']) => Promise<Measurement>;
 }
 
 const same = (a: Face, b: Face) => a.family === b.family && a.weight === b.weight && a.sha256 === b.sha256;
@@ -82,7 +82,8 @@ export async function checkFonts(source: Design, env: FontEnvironment) {
     // Even with the same font, stale geometry must not authorize a changed text layer.
     let result: Measurement | undefined;
     try {
-      result = await env.measure?.(structuredClone(item), { ...design.canvas });
+      const { lines: _lines, measuredBounds: _bounds, ...input } = item;
+      result = await env.measure?.(structuredClone(input), { ...design.canvas });
     } catch {
       return blocked(missing ? 'missing_font_export_blocked' : 'measurement_failed');
     }
