@@ -168,6 +168,7 @@
     "eyes:t03:test": "node --import tsx --test tests/eyes/t03-canvas-interaction.test.mjs",
     "eyes:t03:benchmark": "node --import tsx scripts/benchmark-a22-mac.mjs",
     "eyes:t02:test": "node --test tests/eyes/t02-service-boundary.test.mjs",
+    "eyes:t04:test": "tsc -p desktop && node --import tsx --test tests/eyes/t04-*.test.mjs",
     "desktop:package:mac": "electron-forge package --platform=darwin --arch=arm64",
     "desktop:package:win": "electron-forge package --platform=win32 --arch=x64"
   },
