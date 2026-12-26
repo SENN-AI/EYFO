@@ -326,7 +326,7 @@ function Canvas({ initial, library, idea, switchTo }: Session & { switchTo(value
       <button ref={exportButton} className="eyes-primary eyes-export" title={'导出 PNG · ' + shortcutLabel('export', mac)}
         disabled={!nodes.length || busy || !!saving} onClick={() => {
           if (editing) { document.querySelector<HTMLTextAreaElement>('.eyes-card textarea')?.blur(); }
-          if ('selectedCandidateId' in board.board) toggle('导出');
+          if ('selectedCandidateId' in board.board && 'selectedCandidateSha256' in board.board && board.board.selectedCandidateSha256) toggle('导出');
           else void savePng('canvas');
         }}><Download size={15}/>导出</button>
       {panel === '导出' && <div className="eyes-float eyes-target">

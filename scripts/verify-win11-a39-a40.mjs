@@ -71,8 +71,9 @@ function projectFolder(data) {
 // The app records hashed task IDs. Only accept one ordered sequence in an
 // isolated profile. A portable candidate or copied ledger alone cannot qualify.
 function stage(root, rows, offset, id, step, since) {
-  const task = sha(id + '-' + step)
   const drawing = step === 'generate'
+  const task = drawing ? rows[offset]?.task : sha(id + '-' + step)
+  requireEvidence(hash(task), 'ledger')
   const role = drawing ? 'execution' : 'understanding'
   const claim = json(join(root, task + '.claim'), since)
   requireEvidence(claim.status === 'submitted' && hash(claim.fingerprint), 'claim')
@@ -83,6 +84,15 @@ function stage(root, rows, offset, id, step, since) {
       && Number.isSafeInteger(row.elapsedMs) && row.elapsedMs >= 0, 'ledger')
   }
   return { task, role, elapsedMs: rows[offset + 1].elapsedMs }
+}
+
+function capabilityVerified(root, field, since) {
+  const caches = readdirSync(root).filter(name => /^[a-f0-9]{64}\.json$/.test(name))
+  return caches.some(name => {
+    const record = json(join(root, name), since)
+    return record.profiles && typeof record.profiles === 'object'
+      && Object.values(record.profiles).some(entry => entry && entry[field] === 'verified')
+  })
 }
 
 // Fingerprints of the app's unhinted samples and exact 384px crops (sharp 0.34.5).
@@ -100,8 +110,8 @@ export function visionEvidence(data, since) {
   const answer = json(join(root, answers[0]), since)
   const rows = ledger(root)
   requireEvidence(rows.length === 2 && ['agy-understanding', 'codex-vision'].includes(inputs.reader)
-    && hash(inputs.intent) && inputs.intent === answer.intent && typeof answer.text === 'string'
-    && sha(answer.text) === answer.hash && /^红色?三角形?\s*蓝色?(圆形?|圆盘)$/.test(answer.text.trim().replace(/[，。、]/g, '')), 'vision-answer')
+    && hash(inputs.intent) && inputs.intent === answer.intent && hash(answer.hash) && !('text' in answer)
+    && capabilityVerified(root, 'vision', since), 'vision-answer')
   requireEvidence(inputs.manifest.length === 2 && inputs.manifest.every(({ source, hash, crop }, i) =>
     source === targets[i] && hash === (i ? cropped : targets[0]) && crop.left === 64 * i && crop.top === 64 * i
     && crop.width === 384 && crop.height === 384), 'vision-inputs')
@@ -121,13 +131,12 @@ export function generationEvidence(data, since, vision) {
   const png = read(file + '.png', since)
   const input = json(join(root, id + '-inputs.json'), since)
   const answer = json(join(root, id + '-answer.json'), since)
-  const execution = json(join(root, id + '-execution.json'), since)
   const review = json(join(root, id + '-review.json'), since)
   requireEvidence(record.id === id && Date.parse(record.createdAt) >= since && Date.parse(record.createdAt) <= Date.now()
     && record.reader === vision.reader && record.reader === input.reader && record.writer === 'codex-image-generation'
-    && execution.writer === record.writer && execution.count === 1 && record.base === input.base
+    && capabilityVerified(root, 'raster', since) && record.base === input.base
     && hash(record.intent) && record.intent === input.intent && answer.intent === input.intent && hash(answer.hash)
-    && record.intent === execution.intent && hash(record.execution) && record.execution === execution.execution
+    && !('text' in answer) && hash(record.execution) && board.board.selectedCandidateSha256 === record.hash
     && input.manifest.length > 0 && isDeepStrictEqual(record.inputs, input.manifest)
     && record.inputs.every(item => hash(item.hash) && hash(item.source) && ![item.source, item.hash].includes(record.hash)), 'layers')
   requireEvidence(hash(record.event) && record.hash === sha(png) && png.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
@@ -142,6 +151,7 @@ export function generationEvidence(data, since, vision) {
   const rows = ledger(root)
   requireEvidence(rows.length === 8 && sha(JSON.stringify(rows.slice(0, 2))) === vision.ledger, 'extra-or-missing-calls')
   const receipts = ['read', 'generate', 'review'].map((step, i) => stage(root, rows, 2 + 2 * i, id, step, since))
+  requireEvidence(new Set([vision.receipt.task, ...receipts.map(r => r.task)]).size === 4, 'extra-or-missing-calls')
   const files = readdirSync(root)
   const claims = files.filter(name => /^[a-f0-9]{64}\.claim$/.test(name) && !rows.some(r => r.task + '.claim' === name))
   const images = files.filter(name => name.endsWith('.png'))

@@ -741,3 +741,68 @@ test('A44 | 清单残留 proof 单独核验，拒绝被改写的内容，恢复�
   await checkRetry(root, old, next);
   assert.deepEqual(await exportPortableProject(root), serializeManifest(next.manifest));
 });
+
+function pngWithChunk(source, type, payload) {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? 0xedb88320 ^ (c >>> 1) : (c >>> 1);
+    crcTable[n] = c >>> 0;
+  }
+  const typeBytes = Buffer.from(type, 'latin1');
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(payload.length, 0);
+  let crc = 0xffffffff;
+  for (const byte of Buffer.concat([typeBytes, payload])) crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  const crcBytes = Buffer.alloc(4);
+  crcBytes.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0);
+  const iendOffset = source.length - 12;
+  return Buffer.concat([source.subarray(0, iendOffset), len, typeBytes, payload, crcBytes, source.subarray(iendOffset)]);
+}
+
+function c2paBox(label = 'c2pa', body = Buffer.from('c2pa.created')) {
+  const uuid = Buffer.from('6332706100110010800000aa00389b71', 'hex');
+  const descBody = Buffer.concat([uuid, Buffer.from([0x03]), Buffer.from(label + '\0', 'latin1')]);
+  const descHead = Buffer.alloc(8);
+  descHead.writeUInt32BE(8 + descBody.length, 0);
+  descHead.write('jumd', 4, 'latin1');
+  const inner = Buffer.concat([descHead, descBody, body]);
+  const superHead = Buffer.alloc(8);
+  superHead.writeUInt32BE(8 + inner.length, 0);
+  superHead.write('jumb', 4, 'latin1');
+  return Buffer.concat([superHead, inner]);
+}
+
+test('A42 | 允许合法 C2PA caBX 块原字节入项，拒绝伪造或夹带私密信息的 caBX', async t => {
+  const makeSnapshot = imageBytes => {
+    const base = snapshot();
+    const sha = digest(imageBytes);
+    base.manifest.assets[0].sha256 = sha;
+    const nextDesign = structuredClone(design);
+    nextDesign.provenance.assets[0].sha256 = sha;
+    const designBytes = json(nextDesign);
+    base.manifest.versions[0].design.sha256 = digest(designBytes);
+    base.files.set(base.manifest.assets[0].path, imageBytes);
+    base.files.set(base.manifest.versions[0].design.path, designBytes);
+    return base;
+  };
+  const validC2paPng = pngWithChunk(png, 'caBX', c2paBox());
+  const { root } = await sandbox(t);
+  const saved = await savePortableProject(root, makeSnapshot(validC2paPng));
+  assert.equal(saved.ok, true, JSON.stringify(saved));
+  const reopened = await openPortableProject(root);
+  assert.deepEqual(reopened.issues, []);
+  assert.deepEqual(await readFile(join(root, reopened.manifest.assets[0].path)), validC2paPng);
+
+  const forged = await sandbox(t);
+  const forgedPng = pngWithChunk(png, 'caBX', Buffer.from('not-a-jumbf-c2pa-box-payload-padding-1234567890'));
+  assert.equal((await savePortableProject(forged.root, makeSnapshot(forgedPng))).code, 'private_metadata');
+
+  const leaky = await sandbox(t);
+  const leakyPng = pngWithChunk(png, 'caBX', c2paBox('c2pa', Buffer.from('/Users/alice/private.png Bearer secret123')));
+  assert.equal((await savePortableProject(leaky.root, makeSnapshot(leakyPng))).code, 'private_data');
+
+  const dup = await sandbox(t);
+  const dupPng = pngWithChunk(validC2paPng, 'caBX', c2paBox());
+  assert.equal((await savePortableProject(dup.root, makeSnapshot(dupPng))).code, 'private_metadata');
+});

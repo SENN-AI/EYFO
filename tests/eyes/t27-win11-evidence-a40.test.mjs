@@ -46,11 +46,12 @@ test('A40 isolated receipts bind exact crops, four stages, event, review and ado
   assert.throws(() => requireWindowsTurns('win32', 'x64', turns, vision, generation), /unconfirmed-local-cli/)
 
   const file = join(w.workspace, 'projects', 'proj_eyes', 'candidate-' + candidate.id)
+  const cache = join(root, (await readdir(root)).find(name => /^[a-f0-9]{64}\.json$/.test(name)))
   for (const [path, replacement, error] of [
     [file + '.png', Buffer.from(w.samples[0].bytes, 'base64'), /image/],
     [file + '.review', '0'.repeat(64), /review/],
     [join(root, 'receipts.v1.jsonl'), (await readFile(join(root, 'receipts.v1.jsonl'), 'utf8')).repeat(2), /calls/],
-    [join(root, candidate.id + '-execution.json'), JSON.stringify({ schemaVersion: 1, writer: 'text' }), /layers/],
+    [cache, JSON.stringify({ schemaVersion: 1, generation: 'g', identity: 'local', profiles: {} }), /layers/],
   ]) {
     const saved = await readFile(path)
     await writeFile(path, replacement)
