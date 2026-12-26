@@ -24,7 +24,7 @@ async function checkX64(file) {
   assert.equal(bytes.readUInt16LE(pe + 4), 0x8664)
 }
 
-// Run the unchanged T02 negative/rotation fixture in a separate runtime copy.
+// Run the T02 negative/rotation assertions in a separate runtime copy.
 // Its utility entry is the original installed ASAR. Neither the fixture nor
 // any test-only HTTP client is added to the production application.
 async function exerciseAuthority(bundle, root, asar) {
@@ -34,7 +34,13 @@ async function exerciseAuthority(bundle, root, asar) {
   await cp(bundle, host, { recursive: true, filter: path => !basename(path).startsWith('app.asar') })
   const app = join(host, 'resources', 'app')
   await mkdir(app)
-  await cp(new URL('./authority-host.cjs', import.meta.url), join(app, 'authority-host.cjs'))
+  // The Mac fixture replaces the entire utility environment with only its
+  // workspace. Preserve its assertions and match the Windows service environment.
+  const fixture = await readFile(new URL('./authority-host.cjs', import.meta.url), 'utf8')
+  const env = 'env: { EYES_WORKSPACE_ROOT: root }'
+  assert.equal(fixture.split(env).length, 2)
+  await writeFile(join(app, 'authority-host.cjs'), fixture.replace(env,
+    'env: { EYES_WORKSPACE_ROOT: root, SystemRoot: process.env.SystemRoot, PATH: process.env.PATH }'))
   await writeFile(join(app, 'package.json'), JSON.stringify({ name: 'eyes-fixture', main: 'index.cjs' }))
   // GUI executables do not reliably have a console on Windows.
   await writeFile(join(app, 'index.cjs'), `
@@ -65,6 +71,11 @@ async function exerciseAuthority(bundle, root, asar) {
 test('A36/A03 win32-x64 packaged image, service matrix and teardown', { timeout: 150000 }, async () => {
   assert.equal(process.platform, 'win32')
   assert.equal(process.arch, 'x64')
+  const volume = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    '[IO.DriveInfo]::new([IO.Path]::GetPathRoot([IO.Path]::GetTempPath())).DriveFormat'], { encoding: 'utf8' })
+  assert.equal(volume.status, 0)
+  assert.equal(volume.stdout.trim(), 'NTFS')
+  console.log('Temporary workspace filesystem', volume.stdout.trim())
   const root = await mkdtemp(join(tmpdir(), 'EYES 中文 自检 '))
   try {
     assert.ok(!resolve(root).toLowerCase().startsWith(resolve('.').toLowerCase() + '\\'))
