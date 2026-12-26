@@ -4,7 +4,8 @@ import { operationError, post, WorkError } from './workbench';
 
 type Scope = { projectId: string; boardId: string; sheet: string };
 type Ratio = '2:1' | '1:1';
-type Work = { id: string; text: string; head: string; verified: boolean; versions: number };
+type Work = { id: string; text: string; head: string; verified: boolean; versions: number;
+  readOnly?: boolean; code?: string; hasPreview?: boolean; canRecover?: boolean };
 type Library = {
   method: string; templateVersion: number; previous: string | null; remembered?: Ratio; exported?: string;
   poster?: Work & { selected?: 'A' | 'B' };
@@ -25,7 +26,7 @@ export function WorksDrawer({ scope, reveal }: { scope: Scope; reveal?: (name: s
   const text = draft ?? work?.text ?? '需求分析';
   const dirty = draft !== undefined && draft !== work?.text;
   const preview = work && '/api/eyes/works/' + work.id + '/preview.png?' +
-    new URLSearchParams({ ...scope, version: String(work.versions), ...(poster && slot ? { slot } : {}) });
+    new URLSearchParams({ ...scope, ...(work.versions ? { version: String(work.versions) } : {}), ...(poster && slot ? { slot } : {}) });
   function reset() { setError(''); setFile(''); setDraft(undefined); setSlot(undefined); }
   async function apply(action: { op: string; [key: string]: unknown }) {
     setBusy(true);
@@ -35,7 +36,7 @@ export function WorksDrawer({ scope, reveal }: { scope: Scope; reveal?: (name: s
       const state: Library = await (await post('works', { ...scope, action })).json();
       setLibrary(state);
       reset();
-      if (action.op === 'init' || action.op === 'diagram') {
+      if (action.op === 'init' || action.op === 'diagram' || action.op === 'recover') {
         const info = state.infographic;
         configure({ slots: info?.slots ?? 4, feedback: info?.feedback ?? true,
           ratio: info?.ratio ?? state.remembered ?? '1:1' });
@@ -61,6 +62,15 @@ export function WorksDrawer({ scope, reveal }: { scope: Scope; reveal?: (name: s
         <button aria-pressed={poster} disabled={dirty} onClick={() => { reset(); setKind('poster'); }}>分层海报</button>
         <button aria-pressed={!poster} disabled={dirty} onClick={() => { reset(); setKind('infographic'); }}>矢量信息图</button>
       </div>
+      {work?.readOnly ? <>
+        <small role="status">{work.code === 'newer_schema' ? '新版作品只读，请用新版打开。' :
+          work.canRecover ? '保存中断，已保留原件。可从上次保存恢复副本。' :
+            work.code === 'relocate_asset' ? '原件缺失，仅可预览。' : '作品校验失败，已暂停读写。'}</small>
+        {work.hasPreview && <img src={preview} alt="已校验的只读预览" draggable={false}
+          onError={() => setError('预览读取失败，请重开核对。')}/>}
+        {work.canRecover && <button onClick={() => void apply({ op: 'recover', kind, head: work.head })}>
+          恢复为副本</button>}
+      </> : <>
       {poster ? <small>内置耳机示例 · 产品与底图已锁定</small> : <>
         <div className="work-row">
           {[4, 6].map(slots => <button key={slots} disabled={dirty || slots === settings.slots} aria-pressed={slots === settings.slots}
@@ -104,6 +114,7 @@ export function WorksDrawer({ scope, reveal }: { scope: Scope; reveal?: (name: s
         </div>
       </> : <button className="eyes-primary" onClick={() => poster ? void apply({ op: 'poster' }) : diagram()}>
         <Plus size={15}/>{poster ? '创建 A / B 海报' : '创建信息图'}</button>}
+      </>}
     </>}
     {busy && <small role="status">正在处理本地作品…</small>}
     {error && <span role="alert">{error}</span>}

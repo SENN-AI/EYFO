@@ -137,8 +137,8 @@ export async function generatePosters(hub: AgentHub | { local: Record<Slot, Buff
       check(artwork, 'unknown_candidate');
       return { design: structuredClone(artwork.design), png: Buffer.from(artwork.png) };
     },
-    saveCandidates: (root: string, stageParent: string) =>
-      saveSelection(root, { projectId, boardId }, assets, candidates, undefined, stageParent),
+    saveCandidates: (root: string, stageParent: string, active?: () => boolean) =>
+      saveSelection(root, { projectId, boardId }, assets, candidates, undefined, stageParent, active),
     saveSelection: (root: string, slot: Slot) => saveSelection(root, { projectId, boardId }, assets, candidates, slot),
   };
 }

@@ -212,7 +212,8 @@ export function GenerationPanel(props: Props) {
             }
             if (result.approval) { setMessage(''); setPreview(result); return; }
             if (['verified', 'image_verified'].includes(result.status)) await discover();
-            setMessage([stages[result.status], result.text].filter(Boolean).join(' · '));
+            setMessage(result.reason === 'codex_auth_binding_failed' ? '授权文件绑定失败，请检查登录与链接权限。未提交。' :
+              [stages[result.status], result.text].filter(Boolean).join(' · '));
             if (['reviewed', 'unreviewed'].includes(result.status)) setOpen(false);
           })}>{preview.step === 'read' ? '确认发送选区' : preview.step === 'verify-image' ? '确认验证生图' : '确认生成并回看'}</button></div>
       </div>}

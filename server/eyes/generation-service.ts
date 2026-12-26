@@ -301,8 +301,9 @@ export function generationService(workspace: string, project: Project, factory =
             writer: input.writer }, clean.bytes);
         }
         stage = 'generate';
-        const receipt = await ledger.verifyImage(scope, evidence.generation, async () => {
-          const result = await hub.run(request);
+        const receipt = await ledger.verifyImage(scope, evidence.generation, async submitted => {
+          const result = await hub.run(request, submitted);
+          if (result.reason === 'codex_auth_binding_failed') return { preflight: result.reason };
           image = result.candidate;
           if (result.status === 'pending_verification') return undefined;
           return { requestId, results: [image ? { slot, status: 'success', sha256: image.hash } : { slot, status: 'failed' }] };
@@ -310,7 +311,7 @@ export function generationService(workspace: string, project: Project, factory =
           late = true;
           follow(requestId, completion.then(async settled => { if (settled?.status === 'completed') await keep(); }));
         });
-        if (late || receipt.status !== 'completed') return { status: late ? 'pending_verification' : receipt.status, requestId };
+        if (late || receipt.status !== 'completed') return { status: late ? 'pending_verification' : receipt.status, requestId, reason: receipt.reason };
         await keep();
         return { status: 'image_verified', requestId };
       }) };
@@ -368,7 +369,7 @@ export function generationService(workspace: string, project: Project, factory =
       })).intentVersionId;
       await save('-inputs', { intent, base, reader: reader.id, requested, manifest });
       const run = async (step: 'read' | 'generate' | 'review' | 'calibrate', pair: Pair, prompt: string,
-        images: Request['images'], execution: string, live: () => boolean, requestId = id + '-' + step) => {
+        images: Request['images'], execution: string, live: () => boolean, requestId = id + '-' + step, submitted?: () => void) => {
         const drawing = step === 'generate' || step === 'calibrate';
         const adapter = drawing ? pair.writer : pair.reader;
         const request: Request = {
@@ -397,7 +398,7 @@ export function generationService(workspace: string, project: Project, factory =
         hub.registerUnderstanding({ ...pair.reader, analyze: turn => pair.reader.analyze(checked(turn)) });
         hub.registerExecution({ ...pair.writer, outputFormat, generate: turn => pair.writer.generate(checked(turn)) });
         stage = step;
-        return hub.run(request);
+        return hub.run(request, submitted);
       };
       if (reader.tool.key !== readerKey || writer.tool.key !== writerKey || reader.recipient !== details.reader
         || writer.recipient !== details.writer || (!verify && !probe && profile(writer).capabilities.raster !== 'verified')) {
@@ -505,8 +506,10 @@ export function generationService(workspace: string, project: Project, factory =
               const current = profile(writer);
               const receipt = await ledger.submit({ ...submission, evidence: current }, guard, {
                 ...submission.execution, generation: current.generation,
-                async submit(prepared) {
-                  result = await run('generate', pair, prepared.prompt, [], execution, live, requestId);
+                adapterPreflight: true,
+                async submit(prepared, submitted) {
+                  result = await run('generate', pair, prepared.prompt, [], execution, live, requestId, submitted);
+                  if (result.reason === 'codex_auth_binding_failed') return { preflight: result.reason };
                   if (result.status === 'pending_verification') return undefined;
                   return { requestId, results: [result.candidate
                     ? { slot: id, status: 'success', sha256: result.candidate.hash }
@@ -532,7 +535,7 @@ export function generationService(workspace: string, project: Project, factory =
               if (receipt.status !== 'completed') {
                 ledger.release(requestId);
                 recovery.beforeSubmit();
-                return { status: receipt.status };
+                return { status: receipt.status, reason: receipt.reason };
               }
             } else {
               // Explicit single-use calibration offer for injected legacy adapters.

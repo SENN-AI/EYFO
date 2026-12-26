@@ -50,7 +50,7 @@ const preview = z.strictObject({
 export function preferenceLibrary(location: LibraryLocation) {
   const library = localLibrary(location, 'preferences', preference, p => [p.preferenceId, p.version]);
 
-  function beginRun(input: z.input<typeof context>) {
+  function beginRun(input: z.input<typeof context>, only?: string) {
     const { project: { projectId }, regions, scene } = context.parse(input);
     const runId = randomUUID();
     const ids = new Set(regions.map(r => r.regionId));
@@ -71,13 +71,13 @@ export function preferenceLibrary(location: LibraryLocation) {
       annotations(regionId: string) {
         return structuredClone(forRegion(regionId));
       },
-      async remember(input: z.input<typeof remember>) {
+      async remember(input: z.input<typeof remember>, preferenceId: string = randomUUID()) {
         const { annotationId } = remember.parse(input);
         const note = notes.get(annotationId);
         if (!note) throw new Error('unknown_annotation');
         const { append } = await library.read();
         return append({
-          schemaVersion: 1, preferenceId: randomUUID(), version: 1, enabled: true, revoked: false,
+          schemaVersion: 1, preferenceId, version: 1, enabled: true, revoked: false,
           source: { projectId, regionId: note.regionId, runId, annotationId, text: note.text },
           scene, parameters: note.parameters,
         });
@@ -85,7 +85,7 @@ export function preferenceLibrary(location: LibraryLocation) {
       async preview(input: z.input<typeof preview>) {
         const { regionId, defaults, current_run, locks, toggles } = preview.parse(input);
         const local = regionId ? forRegion(regionId) : [];
-        const applicable = (await library.list()).filter(p => p.scene === scene && !p.revoked);
+        const applicable = (await library.list()).filter(p => p.scene === scene && !p.revoked && (!only || p.preferenceId === only));
         if (Object.keys(toggles).some(id => !applicable.some(p => p.preferenceId === id))) {
           throw new Error('unknown_preference');
         }

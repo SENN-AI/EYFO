@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { rejectProject } from '../../../desktop/platform/cli';
 import { publishOnce } from '../atomic-file';
 
-export type LibraryLocation = { userData: string; projectRoots: readonly string[] };
+export type LibraryLocation = { userData: string; projectRoots: readonly string[]; active?: () => boolean; readOnly?: boolean };
 
 // Each collection has its own append order. A racing save must re-read and
 // check its base version again before it can claim the next position.
@@ -15,20 +15,24 @@ export function localLibrary<T>(
   async function directory() {
     rejectProject(location.userData, location.projectRoots);
     const root = join(await realpath(location.userData), 'eyes-' + collection);
-    await mkdir(root, { recursive: true, mode: 0o700 });
-    if (!(await lstat(root)).isDirectory()) throw new Error('unsafe_library');
+    if (!location.readOnly) await mkdir(root, { recursive: true, mode: 0o700 });
+    const stat = await lstat(root).catch(error => {
+      if (!location.readOnly || error.code !== 'ENOENT') throw error;
+    });
+    if (!stat) return;
+    if (!stat.isDirectory()) throw new Error('unsafe_library');
     rejectProject(root, location.projectRoots);
     return root;
   }
 
   async function read() {
     const root = await directory();
-    const names = (await readdir(root)).filter(name => name.endsWith('.json')).sort();
+    const names = (root ? await readdir(root) : []).filter(name => name.endsWith('.json')).sort();
     const history = new Map<string, T[]>();
     const filename = (index: number) => String(index).padStart(10, '0') + '.json';
     for (const [index, name] of names.entries()) {
       if (name !== filename(index + 1)) throw new Error('incomplete_library');
-      const path = join(root, name);
+      const path = join(root!, name);
       const stat = await lstat(path);
       if (!stat.isFile() || stat.nlink !== 1) throw new Error('unsafe_record');
       const record = schema.parse(JSON.parse(await readFile(path, 'utf8')));
@@ -43,12 +47,13 @@ export function localLibrary<T>(
     return {
       history,
       async append(input: T) {
+        if (!root || location.readOnly) throw new Error('read_only');
         const record = schema.parse(input);
         const [id, version] = key(record);
         if (version !== (history.get(id)?.length ?? 0) + 1) throw new Error('version_conflict');
         const bytes = Buffer.from(JSON.stringify(record));
         const path = join(root, filename(names.length + 1));
-        if (!(await publishOnce(path, bytes)).equals(bytes)) throw new Error('version_conflict');
+        if (!(await publishOnce(path, bytes, location.active)).equals(bytes)) throw new Error('version_conflict');
         return record;
       },
     };

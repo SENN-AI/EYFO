@@ -80,6 +80,19 @@ const template = settings.extend({
   optionalStyleObservations: styleObservations,
 });
 export type Template = z.infer<typeof template>;
+// The built-in method and slot semantics are versioned in code. Its identity
+// travels with the portable snapshot, independently of the local library.
+export function restoreBuiltin(snapshot: { templateId: string; templateVersion: number; aspectRatio: number }, sha256: string) {
+  if (snapshot.aspectRatio !== 16 / 9) throw new Error('invalid_work');
+  return template.parse({
+    templateId: snapshot.templateId, templateVersion: snapshot.templateVersion,
+    schemaVersion: 1, methodId: structureMethod.id, mappings: structureMethod.mappings,
+    displayName: '汇聚与发散', aspectRatio: '16:9', source: { sha256, observations: [] },
+    slots: { inputs: 'many', center: 'one', outputs: 'many', feedback: 'optional' },
+    optionalStyleObservations: [],
+  });
+}
+
 const saveRequest = settings.extend({
   action: z.literal('save_template'), base: templateRef.optional(), reference,
 });

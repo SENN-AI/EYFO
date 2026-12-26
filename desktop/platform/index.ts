@@ -1,7 +1,7 @@
 import { type CliName, macCliResolver, windowsCliResolver, prepareWindowsResolver } from './cli';
 import { MacProcessOwner, WindowsProcessOwner, type ProcessOwner } from './process';
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { chmodSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { mkdir, lstat } from 'node:fs/promises';
 import path from 'node:path';
 import type { UtilityProcess } from 'electron';
@@ -38,6 +38,10 @@ export async function projectPaths(workspace: string) {
   };
 }
 
+export function protectFontCopy(file: string, readOnly: boolean) {
+  if (process.platform !== 'win32') chmodSync(file, readOnly ? 0o400 : 0o600);
+}
+
 const fontHashes = {
   'NotoSansSC-EYES.ttf': '8516a75a9d33624b3307b8a3f633ce4e3fc8a578e90a59040759cbe703e8cda1',
   'coverage.txt': 'fec840d247c17b641217e9d9b3c61c0adc6f5eeb39c313dfb7fc67fa65b6267a',
@@ -63,7 +67,8 @@ export function bundledFontDir() {
     const file = path.join(directory, name);
     const info = lstatSync(file);
     if (!names.includes(name) || !info.isFile() || info.nlink !== 1 || path.relative(file, realpathSync.native(file))
-      || createHash('sha256').update(readFileSync(file)).digest('hex') !== sha256) {
+      || createHash('sha256').update(name === 'coverage.txt'
+        ? readFileSync(file, 'utf8').replaceAll('\r\n', '\n') : readFileSync(file)).digest('hex') !== sha256) {
       throw new Error('Unsafe font resource');
     }
   }

@@ -12,6 +12,9 @@ import test from 'node:test'
 import sharp from 'sharp'
 import { startAuthority } from '../../server/eyes/local-authority-service.ts'
 import { boardId, projectId, candidateCommand, sessionHeader } from '../../server/eyes/routes.ts'
+import { desktopWorks } from '../../server/eyes/works.ts'
+import { LoginBindingDenied } from '../../server/eyes/agents/hub.ts'
+import { createProject, createRegion, preferenceLibrary } from '../../server/eyes/preferences/index.ts'
 import { AgentStore, digest } from '../../server/eyes/agents/store.ts'
 import { ConcurrencyEngine } from '../../server/eyes/authority/concurrency-engine.ts'
 import { TamperRecovery } from '../../server/eyes/authority/tamper-recovery.ts'
@@ -65,6 +68,8 @@ async function fixture(t) {
       const writer = { id: 'codex-image-generation', recipient: control.recipient, features: [], raster: 'native_tool',
         tool: { key: 'account', status, cache, check: cache.read },
         async generate(run) {
+          if (control.bindingDenied) throw new LoginBindingDenied()
+          if (control.startup) await control.startup
           run.submitted()
           calls.push(run.request.purpose)
           control.submitted = run.request
@@ -102,13 +107,14 @@ async function fixture(t) {
     if (previous === undefined) delete process.env.EYES_WORKSPACE_ROOT
     else process.env.EYES_WORKSPACE_ROOT = previous
   })
-  async function restart(offline = false) {
+  async function restart(offline = false, ttlMs) {
     await stop()
-    service = await startAuthority(workspace, token, undefined, offline ? () => {
+    service = await startAuthority(workspace, token, ttlMs, offline ? () => {
       calls.push('unexpected-runtime')
       throw Error('Offline')
     } : factory)
     origin = 'http://127.0.0.1:' + service.port
+    control.expiresAt = service.expiresAt
   }
   await restart()
   const raw = (path, body, credential = token, source = origin) => fetch(origin + path, {
@@ -131,7 +137,7 @@ async function fixture(t) {
   const plan = async (extra = {}) => ({ operation: 'preview', reader: 'agy-understanding', mode: 'compose', text: task,
     version: await version(), selection: [{ id }], ...extra })
   const prepare = async extra => confirm(await call(generation, await plan(extra)))
-  return Object.assign(control, { raw, call, snapshot, version, edit, command, confirm, plan, prepare, restart, id,
+  return Object.assign(control, { raw, call, snapshot, version, edit, command, confirm, plan, prepare, restart, stop, id,
     issue: (requestId, channel) => service.issueAgentSession(requestId, channel) })
 }
 
@@ -1384,4 +1390,257 @@ test('Works | scope, paths, stale previews and redirected folders fail closed of
   await denied(f.raw(path, { sheet: 'first', action }), 'forbidden')
   assert.deepEqual(await readdir(outside), [])
   assert.deepEqual(f.calls, [])
+})
+
+const works = '/api/eyes/works'
+const query = '?projectId=proj_eyes&boardId=board_eyes&sheet=first'
+const diagram = { op: 'diagram', slots: 4, feedback: true, ratio: '2:1', text: '需求分析', head: null }
+const command = action => ({ sheet: 'first', action })
+
+test('Works | pending and newer projects isolate failures, preserve verified previews and recover only to a copy', async t => {
+  const f = await fixture(t)
+  await f.restart(true)
+  const save = action => f.call(works, command(action))
+  await save({ op: 'init' })
+  const { poster } = await save({ op: 'poster' })
+  const base = join(f.workspace, 'works')
+  const source = join(base, poster.id)
+  const preview = works + '/' + poster.id + '/preview.png' + query
+  const image = async () => {
+    const response = await f.raw(preview)
+    assert.equal(response.status, 200)
+    return Buffer.from(await response.arrayBuffer())
+  }
+  const bytes = await image()
+  const original = await readFile(join(source, 'manifest.json'))
+  const marker = join(source, '.eyes-99999-' + digest(original) + '.pending')
+  await writeFile(marker, original)
+  const pending = (await f.call(works + query)).poster
+  assert.equal(pending.code, 'pending')
+  assert.ok(pending.readOnly && pending.hasPreview && pending.canRecover)
+  assert.deepEqual(await image(), bytes)
+  const select = { op: 'select', head: poster.head, slot: 'A' }
+  await denied(f.raw(works, command(select)), 'forbidden')
+  const { infographic, poster: untouched } = await save(diagram)
+  assert.equal(untouched.code, 'pending')
+  assert.ok(infographic.verified)
+  const recover = { op: 'recover', kind: 'poster', head: poster.head }
+  await denied(f.raw(works, command({ ...recover, path: f.root })), 'invalid_input')
+  await denied(f.raw(works, command({ ...recover, head: '0'.repeat(64) })), 'stale_version')
+  assert.equal((await save(recover)).poster.verified, true)
+  assert.equal((await save(select)).poster.selected, 'A')
+  await f.restart(true)
+  assert.equal((await f.call(works + query)).poster.selected, 'A')
+  assert.deepEqual(await readFile(marker), original)
+  assert.deepEqual(await readFile(join(source, 'manifest.json')), original)
+  const target = join(base, infographic.id, 'manifest.json')
+  const view = works + '/' + infographic.id + '/preview.png' + query
+  const png = Buffer.from(await (await f.raw(view)).arrayBuffer())
+  const newer = JSON.parse(await readFile(target, 'utf8'))
+  newer.schemaVersion = 2
+  await writeFile(target, JSON.stringify(newer))
+  const state = await f.call(works + query)
+  assert.equal(state.infographic.code, 'newer_schema')
+  assert.ok(state.infographic.readOnly && state.infographic.hasPreview && !state.infographic.canRecover)
+  assert.deepEqual(Buffer.from(await (await f.raw(view)).arrayBuffer()), png)
+  await denied(f.raw(view.replace('preview.png', 'export.svg')), 'forbidden')
+  await denied(f.raw(works, command({ ...recover, kind: 'infographic', head: infographic.head })), 'forbidden')
+  const edited = await save({ op: 'title', head: state.poster.head, text: '静享每一刻' })
+  assert.equal(edited.poster.text, '静享每一刻')
+  assert.equal(edited.infographic.code, 'newer_schema')
+  assert.equal(await readFile(target, 'utf8'), JSON.stringify(newer))
+  await writeFile(target, 'broken')
+  const isolated = await save({ op: 'export', kind: 'poster', head: edited.poster.head })
+  assert.ok(isolated.exported.endsWith('.png'))
+  assert.equal(isolated.infographic.code, 'invalid_work')
+  assert.equal(isolated.infographic.hasPreview, false)
+  await denied(f.raw(view), 'forbidden')
+  assert.deepEqual(f.calls, [])
+})
+
+test('Works | movable snapshot without local library or font access and dedicated width preference', async t => {
+  const f = await fixture(t)
+  await f.restart(true)
+  const save = action => f.call(works, command(action))
+  const { templateId } = await save({ op: 'init' })
+  const { poster } = await save({ op: 'poster' })
+  const { infographic } = await save(diagram)
+  const svg = works + '/' + infographic.id + '/export.svg' + query
+  const original = await (await f.raw(svg)).text()
+  assert.match(original, /<svg/)
+  for (const name of ['eyes-templates', 'eyes-preferences']) await fs.rename(join(f.workspace, name), join(f.root, name))
+  await f.restart(true)
+  const read = nativeFs.readFileSync
+  try {
+    nativeFs.readFileSync = (file, ...args) => {
+      if (String(file).endsWith('.ttf')) throw Error('missing font')
+      return read(file, ...args)
+    }
+    syncBuiltinESMExports()
+    const state = await f.call(works + query)
+    assert.ok(state.poster.verified && state.infographic.verified)
+    const preview = works + '/' + poster.id + '/preview.png' + query
+    assert.equal((await f.raw(preview)).status, 200)
+    assert.equal((await f.raw(preview + '&slot=A')).status, 200)
+    await denied(f.raw(svg), 'forbidden')
+  } finally { nativeFs.readFileSync = read; syncBuiltinESMExports() }
+  await assert.rejects(fs.lstat(join(f.workspace, 'eyes-templates')), { code: 'ENOENT' })
+  assert.equal(await (await f.raw(svg)).text(), original)
+  assert.notEqual((await save({ op: 'init' })).templateId, templateId)
+  assert.equal(await (await f.raw(svg)).text(), original)
+  const a = await save({ op: 'remember', ratio: '2:1', previous: null })
+  const prefs = preferenceLibrary({ userData: f.workspace, projectRoots: [join(f.workspace, 'works')] })
+  const project = createProject('其他')
+  const region = createRegion(project, '颜色')
+  const run = prefs.beginRun({ project, regions: [region], scene: 'infographic' })
+  const note = run.annotate({ regionId: region.regionId, text: '颜色', parameters: { color: '#123456' } })
+  const other = await run.remember({ action: 'remember', annotationId: note.annotationId })
+  const b = await save({ op: 'remember', previous: a.previous, ratio: '1:1' })
+  assert.equal(b.remembered, '1:1')
+  const c = await save({ op: 'revoke', previous: b.previous })
+  assert.equal(c.previous, null)
+  assert.equal((await save({ op: 'remember', ratio: '2:1', previous: null })).remembered, '2:1')
+  assert.deepEqual(await prefs.get(other.preferenceId), other)
+  const changed = await save({ ...diagram, head: infographic.head, slots: 6 })
+  assert.equal(changed.infographic.slots, 6)
+  const projectData = await openPortableProject(join(f.workspace, 'works', infographic.id))
+  assert.equal(projectData.manifest.versions.at(-1).template.templateId, templateId)
+  assert.deepEqual(f.calls, [])
+})
+
+test('Works | the last T28 checkpoint can veto a fully staged revision without changing any original', async t => {
+  const { root, old, next } = await portable(t)
+  const before = await readdir(root)
+  let active = true
+  const result = await savePortableProject(root, { ...next, active: () => active, checkpoint(stage) {
+    if (stage === 'before_commit') active = false
+  } })
+  assert.equal(result.code, 'expired')
+  assert.deepEqual(await openPortableProject(root), old)
+  assert.deepEqual(await readdir(root), before)
+})
+
+for (const mode of ['expiry', 'shutdown']) {
+  test('Works | real HTTP session ' + mode + ' during staging cancels commit, leaving the previous head intact', async t => {
+    const f = await fixture(t)
+    await f.restart(true)
+    await f.call(works, command({ op: 'init' }))
+    const { infographic } = await f.call(works, command(diagram))
+    const root = join(f.workspace, 'works', infographic.id)
+    const before = await readdir(root)
+    const old = await openPortableProject(root)
+    await f.restart(true, mode === 'expiry' ? 2000 : undefined)
+    const open = fs.open
+    let stopped, staged = false
+    try {
+      fs.open = async (file, ...args) => {
+        const handle = await open(file, ...args)
+        if (String(file).startsWith(root) && file.endsWith('.pending') && args[0] === 'wx') {
+          staged = true
+          if (mode === 'expiry') await new Promise(done => setTimeout(done, Math.max(0, f.expiresAt - Date.now()) + 30))
+          else stopped = f.stop()
+        }
+        return handle
+      }
+      syncBuiltinESMExports()
+      const response = await f.raw(works, command({ ...diagram, head: infographic.head, slots: 6 })).catch(error => {
+        if (mode !== 'shutdown' || error.cause?.code !== 'UND_ERR_SOCKET') throw error
+      })
+      if (response) assert.equal(response.status, 403)
+      assert.equal(staged, true)
+      if (mode === 'expiry') await denied(f.raw(works + query), 'unauthorized', 401)
+      else await stopped
+    } finally { fs.open = open; syncBuiltinESMExports() }
+    assert.deepEqual(await readdir(root), before)
+    assert.deepEqual(await openPortableProject(root), old)
+    assert.deepEqual(f.calls, [])
+  })
+}
+
+test('Works | auth loss at publication rejects preferences, PNG export, selection and edit', async t => {
+  const workspace = await directory(t)
+  const run = desktopWorks(workspace)
+  const save = (action, active = () => true) => run('first', active, { projectId, boardId, action })
+  await save({ op: 'init' })
+  const { poster } = await save({ op: 'poster' })
+  const root = join(workspace, 'works', poster.id)
+  function live(dir, suffix) {
+    return () => !nativeFs.existsSync(dir) || !nativeFs.readdirSync(dir).some(file => file.endsWith(suffix))
+  }
+  const prefs = join(workspace, 'eyes-preferences')
+  await assert.rejects(save({ op: 'remember', previous: null, ratio: '1:1' }, live(prefs, '.tmp')))
+  assert.deepEqual(await readdir(prefs), [])
+  const select = { op: 'select', head: poster.head, slot: 'A' }
+  await assert.rejects(save(select, live(root, '.pending')), /expired/)
+  assert.equal((await openPortableProject(root)).manifestHash, poster.head)
+  const { poster: selected } = await save(select)
+  const head = selected.head
+  await assert.rejects(save({ op: 'title', head, text: '静享每一刻' }, live(root, '.pending')), /expired/)
+  assert.equal((await openPortableProject(root)).manifestHash, head)
+  const exports = join(workspace, 'exports')
+  await assert.rejects(save({ op: 'export', kind: 'poster', head }, live(exports, '.tmp')))
+  assert.deepEqual(await readdir(exports), [])
+})
+
+test('Works | replacing the already-checked parent during library access cannot redirect a write', async t => {
+  const f = await fixture(t)
+  await f.restart(true)
+  await f.call(works, command({ op: 'init' }))
+  const base = join(f.workspace, 'works')
+  const outside = join(f.root, 'outside')
+  await mkdir(outside)
+  const list = fs.readdir
+  let swapped = false
+  try {
+    fs.readdir = async (dir, ...args) => {
+      if (!swapped && dir === join(f.workspace, 'eyes-preferences')) {
+        swapped = true
+        await fs.rename(base, join(f.root, 'previous'))
+        await fs.symlink(outside, base, 'junction')
+      }
+      return list(dir, ...args)
+    }
+    syncBuiltinESMExports()
+    await denied(f.raw(works, command(diagram)), 'forbidden')
+    assert.equal(swapped, true)
+    assert.deepEqual(await list(outside), [])
+  } finally { fs.readdir = list; syncBuiltinESMExports() }
+})
+
+for (const verification of [true, false]) {
+  test('Billing | binding refused before ' + (verification ? 'calibration' : 'generation') + ' never records submission', async t => {
+    const f = await fixture(t)
+    f.bindingDenied = true
+    f.verified = !verification
+    const offer = verification ? await f.command('verify-image', {
+      reader: 'agy-understanding', writer: 'codex-image-generation', version: await f.version(),
+    }) : await f.prepare()
+    const answer = await f.confirm(offer)
+    assert.equal(answer.status, 'pre_submit_failed')
+    assert.equal(answer.reason, 'codex_auth_binding_failed')
+    const ledger = new BillingLedger(f.root, [f.workspace])
+    const state = ledger.inspect(offer.requestId)
+    assert.equal(state.status, answer.status)
+    assert.equal(state.reason, answer.reason)
+    assert.deepEqual(state.results, [])
+    const folder = join(f.root, 'eyes-billing-v1')
+    const entries = (await readdir(folder)).filter(name => name.startsWith(digest(offer.requestId))).sort()
+    assert.deepEqual(await Promise.all(entries.map(async name =>
+      JSON.parse(await readFile(join(folder, name), 'utf8')).event.kind)), ['intent', 'pre_submit_failed'])
+    assert.deepEqual(f.calls, verification ? [] : ['analyze'])
+  })
+}
+
+test('Billing | timeout before run.submitted closes the fence against a late startup', async t => {
+  const f = await fixture(t)
+  f.billingTimeoutMs = 40
+  await f.restart()
+  const gate = Promise.withResolvers()
+  f.startup = gate.promise
+  const offer = await f.prepare()
+  try { assert.equal((await f.confirm(offer)).status, 'pre_submit_failed') }
+  finally { gate.resolve() }
+  await new Promise(done => setTimeout(done, 80))
+  assert.deepEqual(f.calls, ['analyze'])
+  assert.equal(new BillingLedger(f.root, [f.workspace]).inspect(offer.requestId).status, 'pre_submit_failed')
 })

@@ -260,7 +260,7 @@ test('development and packaged fonts are readable by sharp, pinned and outside a
   for (const directory of [source, fonts]) {
     assert.equal(digest(await readFile(join(directory, 'NotoSansSC-EYES.ttf'))),
       '8516a75a9d33624b3307b8a3f633ce4e3fc8a578e90a59040759cbe703e8cda1')
-    assert.equal(digest(await readFile(join(directory, 'coverage.txt'))),
+    assert.equal(digest((await readFile(join(directory, 'coverage.txt'), 'utf8')).replaceAll('\r\n', '\n')),
       'fec840d247c17b641217e9d9b3c61c0adc6f5eeb39c313dfb7fc67fa65b6267a')
     assert.equal(digest(await readFile(join(directory, 'LICENSE.txt'))),
       '8eda11e8493c7e646084d9189261ff585501fccfc610395256f66b61ab4c3b45')
@@ -269,6 +269,9 @@ test('development and packaged fonts are readable by sharp, pinned and outside a
     assert.ok(result.measurement.bounds.width > 0)
   }
   const coverage = join(fonts, 'coverage.txt')
+  await writeFile(coverage, (await readFile(coverage, 'utf8')).replace(/\r?\n/g, '\r\n'))
+  assert.equal(packaged.bundledFontDir(), fonts)
+  await loadPosterFont(fonts)
   await writeFile(coverage, 'tampered')
   await assert.rejects(loadPosterFont(fonts), /missing_font_export_blocked/)
   const outside = join(root, 'outside')
@@ -444,6 +447,67 @@ test('the pinned sharp copy lives only for the rendering process', async t => {
     { encoding: 'utf8', env: { ...process.env, TMPDIR: temp, TEMP: temp, TMP: temp } }))
   assert.equal(result.count, 1)
   assert.equal(result.hash, '8516a75a9d33624b3307b8a3f633ce4e3fc8a578e90a59040759cbe703e8cda1')
-  if (process.platform !== 'win32') assert.equal(result.mode, 0o600)
+  if (process.platform !== 'win32') assert.equal(result.mode, 0o400)
   assert.ok(!(await readdir(temp)).some(name => name.startsWith('eyes-font-')))
+})
+
+test('private font revalidation rejects replacement, hard links and same-inode tampering before sharp', async t => {
+  const { root } = await fixture(t)
+  const temp = join(root, 'private')
+  await mkdir(temp)
+  const script = `
+    import assert from 'node:assert/strict'
+    import { loadPosterFont } from './server/eyes/design/font.ts'
+    import { chmodSync, linkSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+    import { join } from 'node:path'
+    import { tmpdir } from 'node:os'
+    const render = await loadPosterFont()
+    const dir = readdirSync(tmpdir()).find(name => name.startsWith('eyes-font-'))
+    const file = join(tmpdir(), dir, 'NotoSansSC-EYES.ttf')
+    const peer = file + '.other'
+    const bytes = readFileSync(file)
+    const rejects = () => assert.rejects(render({ text: '中文', size: 24, color: '#ffffff',
+      bounds: { x: 0, y: 0, width: 120, height: 60 } }), /missing_font_export_blocked/)
+    renameSync(file, peer)
+    writeFileSync(file, bytes)
+    await rejects()
+    unlinkSync(file)
+    renameSync(peer, file)
+    linkSync(file, peer)
+    await rejects()
+    unlinkSync(peer)
+    chmodSync(file, 0o600)
+    writeFileSync(file, bytes.fill(0, 0, 1).fill(0xff, 1, 8))
+    await rejects()
+  `
+  execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script],
+    { env: { ...process.env, TMPDIR: temp, TEMP: temp, TMP: temp } })
+  assert.ok(!(await readdir(temp)).some(name => name.startsWith('eyes-font-')))
+})
+
+test('real sharp rendering exits normally including a simulated FreeType lock at exit', async t => {
+  const { root } = await fixture(t)
+  for (const locked of [false, true]) {
+    const temp = join(root, locked ? 'locked' : 'unlocked')
+    await mkdir(temp)
+    const script = `
+      import { loadPosterFont } from './server/eyes/design/font.ts'
+      import fs from 'node:fs'
+      import { syncBuiltinESMExports } from 'node:module'
+      const render = await loadPosterFont()
+      const result = await render({ text: '中文', size: 24, color: '#ffffff', bounds: { x: 0, y: 0, width: 120, height: 60 } })
+      if (!result.overlay.input.length) throw new Error('empty render')
+      if (${locked}) {
+        fs.rmSync = () => { throw Object.assign(new Error('locked'), { code: 'EBUSY' }) }
+        syncBuiltinESMExports()
+      }
+      console.log('rendered')
+    `
+    const stdout = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script],
+      { encoding: 'utf8', env: { ...process.env, TMPDIR: temp, TEMP: temp, TMP: temp } })
+    assert.equal(stdout.trim(), 'rendered')
+    const copies = (await readdir(temp)).filter(name => name.startsWith('eyes-font-'))
+    if (locked) assert.equal(copies.length, 1)
+    else if (process.platform !== 'win32') assert.deepEqual(copies, [])
+  }
 })

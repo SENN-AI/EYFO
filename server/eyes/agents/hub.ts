@@ -179,7 +179,7 @@ export class AgentHub {
 
   cancel(id: string) { this.active.get(id)?.abort(); }
 
-  async run(raw: Request): Promise<Result> {
+  async run(raw: Request, onSubmission?: () => void): Promise<Result> {
     const reader = raw.role === 'understanding' ? this.understanding.get(raw.adapter) : undefined;
     const writer = raw.role === 'execution' ? this.execution.get(raw.adapter) : undefined;
     const adapter = reader ?? writer;
@@ -251,6 +251,7 @@ export class AgentHub {
           if (check()) throw new Error('Capability changed');
           if (existsSync(run.turn.output) && readdirSync(run.turn.output).length) throw new Error('Stale output');
           if (!this.store.claim(requestId, approval.fingerprint)) throw new Error('Already submitted');
+          onSubmission?.();
           submitted = true;
           submittedAt = Date.now();
           this.store.record(requestId, role, start, 'submitted', 'authorized');

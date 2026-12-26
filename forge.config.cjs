@@ -1,3 +1,4 @@
+const { Buffer } = require('node:buffer')
 const { createHash } = require('node:crypto')
 const { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync,
   readFileSync, realpathSync, writeFileSync } = require('node:fs')
@@ -37,7 +38,8 @@ function readFonts(root, parts) {
       if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== info.dev || opened.ino !== info.ino) {
         throw new Error('Unsafe font resource: ' + name)
       }
-      const bytes = readFileSync(fd)
+      const bytes = name === 'coverage.txt'
+        ? Buffer.from(readFileSync(fd, 'utf8').replaceAll('\r\n', '\n')) : readFileSync(fd)
       if (createHash('sha256').update(bytes).digest('hex') !== sha256) {
         throw new Error('Unsafe font resource: ' + name)
       }

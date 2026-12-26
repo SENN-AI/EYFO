@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type { Design } from '../design/schema';
-import { check, fileName, readProjectFile } from '../portable/path-guard';
+import { check, fileName, readProjectFile, verifyBoundary } from '../portable/path-guard';
 import { digest, openPortableProject, type FileRef, type Manifest } from '../portable/project-contract';
 import { recoverToDirectory, savePortableProject } from '../portable/safe-store';
 import { renderPoster, validatePoster, type RenderOptions } from './render';
@@ -47,8 +47,9 @@ export function emptyPosterManifest(ids: { projectId: string; boardId: string })
 // T28 appends exactly one version per save. Assemble the immutable candidate
 // history off-project, then publish the entire selection in ONE transaction.
 export async function saveSelection(root: string, ids: { projectId: string; boardId: string },
-  assets: Map<string, { bytes: Buffer; name: string }>, candidates: Map<Slot, Artwork>, chosen: Slot | undefined, stageParent = tmpdir()) {
+  assets: Map<string, { bytes: Buffer; name: string }>, candidates: Map<Slot, Artwork>, chosen: Slot | undefined, stageParent = tmpdir(), active?: () => boolean) {
   check(chosen ? candidates.has(chosen) : candidates.size === 2, 'unknown_candidate');
+  verifyBoundary();
   const stage = await mkdtemp(join(stageParent, 'eyes-poster-'));
   try {
     const manifest = emptyPosterManifest(ids);
@@ -62,15 +63,16 @@ export async function saveSelection(root: string, ids: { projectId: string; boar
     const slots = [...candidates.keys()];
     for (const slot of chosen ? slots.filter(s => s !== chosen).concat(chosen) : slots) {
       append(manifest, files, candidates.get(slot)!, slot, slot !== chosen);
-      const saved = await savePortableProject(stage, { manifest, expectedHead, files });
+      const saved = await savePortableProject(stage, { manifest, expectedHead, files, active });
       if (!saved.ok) throw new Error(saved.code);
       expectedHead = saved.head;
       files.clear();
     }
-    const result = await recoverToDirectory(stage, root);
+    const result = await recoverToDirectory(stage, root, active);
     if (!result.ok) throw new Error(result.code);
     return result.head;
   } finally {
+    verifyBoundary();
     await rm(stage, { recursive: true, force: true, maxRetries: 3 });
   }
 }
@@ -132,12 +134,12 @@ export async function openPoster(root: string, options: RenderOptions = {}) {
   return {
     head, selected, compare,
     source: structuredClone(current.design), preview: Buffer.from(current.png),
-    async select(choice: Slot) {
+    async select(choice: Slot, active?: () => boolean) {
       check(!selected, 'already_selected');
       const next = structuredClone(manifest);
       const files = new Map<string, Buffer>();
       append(next, files, await compare(choice));
-      const saved = await savePortableProject(root, { manifest: next, expectedHead: head, files });
+      const saved = await savePortableProject(root, { manifest: next, expectedHead: head, files, active });
       if (!saved.ok) throw new Error(saved.code);
       return saved.head;
     },
@@ -154,12 +156,12 @@ export async function openPoster(root: string, options: RenderOptions = {}) {
       return {
         source: structuredClone(edited.design),
         exportPng: () => Buffer.from(edited.png),
-        async save() {
+        async save(active?: () => boolean) {
           check(digest(await readProjectFile(root, 'manifest.json')) === head, 'stale_head');
           const next = structuredClone(manifest);
           const files = new Map<string, Buffer>();
           append(next, files, edited);
-          const saved = await savePortableProject(root, { manifest: next, expectedHead: head, files });
+          const saved = await savePortableProject(root, { manifest: next, expectedHead: head, files, active });
           if (!saved.ok) throw new Error(saved.code);
           return saved.head;
         },
