@@ -1,6 +1,7 @@
 // Compiled in the supervisor as well as during discovery. No script text or
 // command-line fragment is ever taken from the wrapper or from the caller.
-export const trustSource = String.raw`
+export function trustSource() {
+  return String.raw`
     [StructLayout(LayoutKind.Sequential)]
     struct FileInfoByHandle {
         public uint Attributes;
@@ -174,3 +175,4 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & ""%_prog%""  ""%dp0%\no
                             projects=t.projects, identity=identity };
     }
 `;
+}

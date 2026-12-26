@@ -17,7 +17,8 @@ try {
   exit 1
 }
 `;
-const program = String.raw`
+function program() {
+  return String.raw`
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -33,7 +34,7 @@ using System.Web.Script.Serialization;
 using Microsoft.Win32.SafeHandles;
 
 public sealed class EyesHost {
-${trustSource}
+${trustSource()}
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
     static extern IntPtr CreateJobObjectW(IntPtr attributes, string name);
     [DllImport("kernel32.dll")]
@@ -140,6 +141,7 @@ ${trustSource}
     }
 }
 `;
+}
 
 // Check the compiler scratch location before trusting any assembly bytes.
 // This bootstrap cannot rely on the helper it is about to build.
@@ -187,7 +189,7 @@ function compile(root: string, loader: string, env: NodeJS.ProcessEnv) {
     }
     const source = join(dir, 'host.cs');
     const output = join(dir, 'host.dll');
-    writeFileSync(source, program, { flag: 'wx' });
+    writeFileSync(source, program(), { flag: 'wx' });
     const compiler = join(root, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
     const result = spawnSync(compiler, ['/nologo', '/optimize+', '/target:library', '/platform:x64',
       '/reference:System.Web.Extensions.dll', '/out:' + output, source], {

@@ -31,7 +31,8 @@ export interface ProcessOwner {
 // The watchdog owns the session. A second member holds its PGID live and
 // watches a private pipe. If the leader dies first, EOF still reaps the group.
 // Neither the service nor a delayed timer ever signals a remembered PGID.
-const watchdog = String.raw`
+function watchdog() {
+  return String.raw`
   const {spawn} = require('node:child_process');
   function reap() { process.kill(-process.pid, 'SIGKILL'); }
   process.on('disconnect', reap);
@@ -75,6 +76,7 @@ const watchdog = String.raw`
     });
   });
 `;
+}
 
 export class MacProcessOwner implements ProcessOwner {
   private groups = new Map<string, { task: ManagedTask; stop: (why: 'timeout' | 'canceled') => void }>();
@@ -86,7 +88,7 @@ export class MacProcessOwner implements ProcessOwner {
       || !Number.isSafeInteger(launch.timeoutMs) || launch.timeoutMs <= 0 || launch.timeoutMs > 2147483647) {
       throw new Error('Invalid managed launch');
     }
-    const child = spawn(process.execPath, ['-e', watchdog], {
+    const child = spawn(process.execPath, ['-e', watchdog()], {
       cwd: launch.cwd, detached: true, shell: false, stdio: ['pipe', 'pipe', 'ignore', 'ipc'],
       env: { ELECTRON_RUN_AS_NODE: '1' },
     });
