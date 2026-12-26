@@ -1,3 +1,4 @@
+import { desktopWorks } from './works';
 import { openLibrary } from './library';
 import { exportPng } from './export';
 import { z } from 'zod';
@@ -16,7 +17,7 @@ import { withSnapshotDigest } from '../../src/core/installedRuntimeRegistry';
 import { rendererFile } from '../../desktop/platform';
 import { handleLocalRead, sendJson, writeNdjson } from './local-api';
 import { canvasEdit, NewerBoard } from './project';
-import { allowedRoute, candidateCommand, boardId, executionId, projectId, sessionHeader, staticType } from './routes';
+import { worksPath, allowedRoute, candidateCommand, boardId, executionId, projectId, sessionHeader, staticType } from './routes';
 
 import { AuthorityError, guardCommand, parse, type Principal } from './authority/command-guard';
 import { digest } from './agents/store';
@@ -108,6 +109,7 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
     }),
     pluginRuntime: new PluginRuntimeHost({ installedModules: [], safeMode: true }).snapshot(),
   };
+  const works = desktopWorks(workspace);
   let inspecting = false;
   let origin = '';
   const session = createSession(token, ttlMs);
@@ -169,6 +171,15 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
     }
     if (url.pathname === '/api/eyes/library' && req.method === 'GET') return sendJson(res, await library.list());
     const { project, generation } = library.current;
+    if (req.method === 'GET' && (url.pathname === worksPath || url.pathname.startsWith(worksPath + '/'))) {
+      const sheet = url.searchParams.get('sheet')!;
+      return library.run(sheet, false, async () => {
+        const result = await works(sheet, credential.active, url);
+        if (!Buffer.isBuffer(result)) return sendJson(res, result);
+        res.setHeader('Content-Type', url.pathname.endsWith('.svg') ? 'image/svg+xml' : 'image/png');
+        return res.end(result);
+      });
+    }
     if (req.method === 'POST') {
       const canvas = url.pathname === '/api/eyes/canvas';
       const generating = url.pathname === '/api/eyes/generation';
@@ -184,6 +195,10 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
       }
       return library.run(sheet, generating && command.operation === 'status', async () => {
         if (library.current.project !== project) throw new Error('Changed sheet');
+        if (url.pathname === worksPath) {
+          if (typeof sheet !== 'string') throw forbidden();
+          return sendJson(res, await works(sheet, credential.active, command));
+        }
         if (url.pathname === '/api/eyes/export') {
           const { version, target } = z.strictObject({ projectId: z.literal(projectId), boardId: z.literal(boardId),
             version: z.string(), target: z.enum(['canvas', 'adopted']) }).parse(command);
@@ -196,7 +211,9 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
             version: z.string(), action: canvasEdit }), command);
           checkEdit(await project.snapshot(), version, action, agent);
           const result = await project.apply(version, action, credential.active);
-          generation.sync(result);
+          generation.sync(result, action.kind === 'note' || action.kind === 'import' ? result.blocks.at(-1)?.blockId
+            : action.kind === 'changeText' ? action.id
+            : action.kind === 'move' && action.positions.length === 1 ? action.positions[0].id : undefined);
           return sendJson(res, action.kind === 'move' ? { version: result.board.updatedAt } : result);
         }
         if (url.pathname === '/api/eyes/inspect') {

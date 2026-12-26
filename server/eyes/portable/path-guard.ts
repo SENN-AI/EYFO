@@ -1,4 +1,5 @@
-import { constants } from 'node:fs';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { constants, lstatSync, realpathSync } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 
@@ -59,9 +60,28 @@ export function distinctPaths(paths: string[]) {
   }
 }
 
+// A desktop request must keep the same directory across all nested T28
+// reads, staging, rollback and commit, including recovery into a second root.
+const boundary = new AsyncLocalStorage<() => void>();
+export function withProjectBoundary<T>(verify: () => void, run: () => Promise<T>) {
+  return boundary.run(verify, run);
+}
+export function bindDirectory(path: string) {
+  const identity = lstatSync(path, { bigint: true });
+  const verify = () => {
+    const stat = lstatSync(path, { bigint: true });
+    check(stat.isDirectory() && stat.dev === identity.dev && stat.ino === identity.ino &&
+      !relative(path, realpathSync.native(path)), 'unsafe_root');
+  };
+  verify();
+  return verify;
+}
+export function verifyBoundary() { boundary.getStore()?.(); }
+
 // The caller selects the root locally. Resolve OS aliases above it (e.g. macOS /var)
 // once, then reject links at the root and at every project component.
 export async function projectRoot(root: string) {
+  verifyBoundary();
   // lstat('link/.') and lstat('link/') may follow the final link. Never
   // probe a UNC share or Win32 device while deciding whether it is local.
   check(typeof root === 'string' && !/^[\\/]{2}|^\\|(?:^|[\\/])\.{1,2}(?:[\\/]|$)|[\\/]$|\0/.test(root)
@@ -70,6 +90,7 @@ export async function projectRoot(root: string) {
   check(!stat.isSymbolicLink() && stat.isDirectory(), 'unsafe_root');
   const canonical = await realpath(root);
   check(canonical.length <= 240, 'path_too_long');
+  verifyBoundary();
   return canonical;
 }
 
@@ -86,12 +107,14 @@ export async function resolveFile(root: string, path: string) {
     const stat = await lstat(current).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== 'ENOENT') throw error;
     });
+    verifyBoundary();
     if (!stat && last) return current;
     check(stat && !stat.isSymbolicLink(), 'unsafe_link');
     check(last ? stat.isFile() : stat.isDirectory(), 'invalid_file_type');
     if (last) check(stat.nlink === 1, 'unsafe_link');
     check(relative(base, await realpath(current)) === relative(base, resolve(current)), 'unsafe_link');
   }
+  verifyBoundary();
   return current;
 }
 
@@ -103,7 +126,9 @@ export async function readProjectFile(root: string, path: string) {
     const entry = await lstat(file, { bigint: true });
     check(stat.isFile() && stat.nlink === 1n && stat.dev === entry.dev && stat.ino === entry.ino, 'unsafe_link');
     check(stat.size <= BigInt(path.endsWith('.json') ? 16 << 20 : 128 << 20), 'file_too_large');
-    return await handle.readFile();
+    const bytes = await handle.readFile();
+    verifyBoundary();
+    return bytes;
   } finally {
     await handle.close();
   }

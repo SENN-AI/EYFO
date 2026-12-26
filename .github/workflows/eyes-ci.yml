@@ -88,6 +88,7 @@ jobs:
       - run: npm run eyes:t11:test
       - run: npm run eyes:t12:a21:test
       - run: npm run eyes:t27:test
+      - run: npm run eyes:t28:kit:test
       - run: npm run host-kit:test
       - run: npm run workspace-shell-v0:test
       - run: npm run execution-output-selection-v0:test

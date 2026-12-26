@@ -24,17 +24,27 @@ const features = {
 
 // Free text cannot prove that a lock is preserved. Surface every affected constraint
 // on manual changes. Confirmation is bound to this exact diff and lock snapshot.
-export function preflight(raw: Plan, evidence: Evidence, current: Profile, confirmedDiff?: string) {
+export function preflight(raw: Plan, evidence: Evidence, current: Profile, confirmedDiff?: string,
+  verifyRaster = false) {
   const input = parse(plan, raw);
   const expected = parse(profile, current);
   if (!evidence || evidence.identity !== expected.identity || evidence.tool !== expected.tool
     || evidence.generation !== expected.generation || evidence.model !== input.model || !evidence.capabilities) {
     throw new AuthorityError('unsupported', '执行器身份、目标模型或能力代次已变化，请重新验证');
   }
-  const diff = digest(JSON.stringify([input, expected]));
+  const diff = digest(JSON.stringify(verifyRaster ? [input, expected, 'verify-raster'] : [input, expected]));
   if (input.original !== input.final && input.locks.length && confirmedDiff !== diff) {
     const items = input.locks.map(lock => lock.kind + '/' + lock.id + ' ' + lock.constraint);
     throw new PromptConflict(diff, items);
+  }
+  // An explicitly approved first drawing only. Never waive any image, lock or edit checks.
+  if (verifyRaster) {
+    const raster = evidence.capabilities.raster;
+    if (input.referenceCount || input.mask || input.transparent || input.locks.length || input.original !== input.final
+      || (raster !== undefined && raster !== 'pending_verification')) {
+      throw new AuthorityError('unsupported', '请重新核对首次生图授权');
+    }
+    return { ...input, diff };
   }
   const required: (keyof typeof features)[] = ['raster'];
   if (input.referenceCount) required.push('reference');

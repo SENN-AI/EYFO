@@ -1,13 +1,14 @@
+import { chatFields, conversation, point } from './chat';
 import type { Options, Tool } from '../../src/eyes/workbench';
 import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import sharp from 'sharp';
+import { verifyCandidatePng } from './portable/project-contract';
 import { z } from 'zod';
 import { generationHost, localOpinion } from '../../desktop/platform/generation';
 import { AgentHub, AgentStore, codexAdapters, discover, discoverCodex } from './agents';
 import { agyUnderstanding } from './agents/agy';
-import { approvalFor, type ExecutionAdapter, type Request, type Run, type UnderstandingAdapter } from './agents/hub';
+import { approvalFor, type ExecutionAdapter, type Request, type Result, type Run, type SubmissionGate, type UnderstandingAdapter } from './agents/hub';
 import { digest } from './agents/store';
 import { PublicationPending, publishOnce } from './atomic-file';
 import { gallery, type Candidate } from './candidates';
@@ -28,14 +29,15 @@ import { TamperRecovery } from './authority/tamper-recovery';
 const readerId = z.enum(['agy-understanding', 'codex-vision']);
 const common = { projectId: z.literal(projectId), boardId: z.literal(boardId) };
 const command = z.discriminatedUnion('operation', [
+  z.strictObject({ ...common, ...chatFields, operation: z.literal('chat') }),
   z.strictObject({ ...common, operation: z.literal('samples') }),
   z.strictObject({ ...common, operation: z.literal('status') }),
   z.strictObject({ ...common, operation: z.literal('tools') }),
   z.strictObject({ ...common, operation: z.literal('verify-image'), reader: readerId,
     writer: z.literal('codex-image-generation'), version: z.string() }),
-  z.strictObject({ ...common, operation: z.literal('preview'), reader: readerId, writer: z.literal('codex-image-generation').optional(),
+  z.strictObject({ ...common, operation: z.literal('preview'), reader: readerId.optional(), writer: z.literal('codex-image-generation').optional(),
     mode: z.enum(['verify', 'compose']), text: z.string().trim().max(500), version: z.string(),
-    selection: z.array(region).min(1).max(4) }),
+    selection: z.array(region).max(4) }),
   z.strictObject({ ...common, operation: z.literal('confirm'), approval: z.uuid() }),
   z.strictObject({ ...common, operation: z.literal('decline'), approval: z.uuid() }),
   z.strictObject({ ...common, operation: z.literal('switch'), approval: z.uuid(),
@@ -43,7 +45,7 @@ const command = z.discriminatedUnion('operation', [
       z.strictObject({ prompt: z.string().trim().min(1).max(1600) })]) }),
   z.strictObject({ ...common, operation: z.literal('results') }),
   z.strictObject({ ...common, operation: z.literal('retain'), requestId: z.uuid() }),
-  z.strictObject({ ...common, operation: z.literal('adopt'), id: z.uuid(), version: z.string() }),
+  z.strictObject({ ...common, operation: z.literal('adopt'), position: point.optional(), id: z.uuid(), version: z.string() }),
 ]);
 const model = 'gpt-6.3-astra';
 const outputFormat = 'png';
@@ -59,6 +61,7 @@ export interface Runtime {
   approvalMs?: number;
   billingTimeoutMs?: number;
   tools?(): Promise<Options>;
+  writer?(): Promise<ExecutionAdapter>;
   adapters(reader: z.infer<typeof readerId>): Promise<Pair>;
   close(): Promise<void>;
 }
@@ -68,12 +71,21 @@ export function desktopRuntime(workspace: string): Runtime {
   const projects = [workspace];
   const store = new AgentStore(host.userData, projects);
   const { owner, machine } = host;
+  // Re-discover for execution. The same owner also cancels pending platform preparation on close.
+  const probeCodex = () => discoverCodex(store, { owner, machine, projects });
+  const probeAgy = () => discover(store, { owner, projects, name: 'agy', identity: host.agyIdentity });
+  async function loadCodex() {
+    const tool = await probeCodex();
+    if (!('key' in tool) || !tool.key) throw new Error('Codex unavailable');
+    return codexAdapters({ owner, tool, plan: 'pro' });
+  }
   return {
+    writer: async () => (await loadCodex()).execution,
     store, close: () => owner.close(),
     async tools() {
       const options: Options = { reader: [], writer: [] };
-      const codex = await discoverCodex(store, { owner, machine, projects });
-      const agy = await discover(store, { owner, projects, name: 'agy', identity: host.agyIdentity });
+      const codex = await probeCodex();
+      const agy = await probeAgy();
       function add(layer: keyof Options, tool: typeof agy, id: string, label: string) {
         if (tool.status === 'not_installed') return;
         let status: Tool['status'] = '不可用';
@@ -91,11 +103,9 @@ export function desktopRuntime(workspace: string): Runtime {
       return options;
     },
     async adapters(reader) {
-      const tool = await discoverCodex(store, { owner, machine, projects });
-      if (!('key' in tool) || !tool.key) throw new Error('Codex unavailable');
-      const codex = codexAdapters({ owner, tool, plan: 'pro' });
+      const codex = await loadCodex();
       if (reader === 'codex-vision') return { reader: codex.understanding, writer: codex.execution };
-      const agy = await discover(store, { owner, projects, name: 'agy', identity: host.agyIdentity });
+      const agy = await probeAgy();
       if (!('key' in agy) || !agy.key || agy.version !== '1.6.4') throw new Error('Antigravity unavailable');
       return { reader: agyUnderstanding(agy, owner), writer: codex.execution };
     },
@@ -109,6 +119,8 @@ type Decision = (active: () => boolean) => Promise<unknown>;
 const stale = () => new AuthorityError('stale_version', '原稿已变化，请重新预览');
 const unsupported = () => new AuthorityError('unsupported', '工具身份或能力已变化，请先单独验证');
 const approvalRequired = () => new AuthorityError('approval_required', '请重新确认接收方、素材、工具、费用和稿数');
+// In-memory target for a new image, distinct from every UUID block.
+const canvasSource = 'canvas:new-image';
 const scopeOf = (nodeId: string) => ({ projectId, boardId, nodeId });
 const human = (target: Target) => ({ ...target, actor: 'human', channel: 'ui' } as const);
 const locked = (board: Board) => board.layers[0].locked !== false || board.blocks.some(b =>
@@ -119,7 +131,8 @@ const locked = (board: Board) => board.layers[0].locked !== false || board.block
 async function protect(workspace: string, board: Board, inputs: Candidate['inputs']) {
   const paths = await projectPaths(workspace);
   const folder = dirname(paths.snapshot);
-  const head = readdirSync(folder).filter(n => /^board-\d{10}\.json$/.test(n)).sort().at(-1);
+  const latest = () => readdirSync(folder).filter(n => /^board-\d{10}\.json$/.test(n)).sort().at(-1);
+  const head = latest();
   const path = head ? join(folder, head) : paths.snapshot;
   const original = Buffer.from(JSON.stringify(board));
   const baseline = digest(original);
@@ -136,7 +149,7 @@ async function protect(workspace: string, board: Board, inputs: Candidate['input
     return read(path);
   });
   recovery.beforeSubmit();
-  return { recovery, baseline };
+  return { recovery, baseline, isHead: () => latest() === head };
 }
 
 function authority(store: AgentStore, workspace: string, timeout = 300_000) {
@@ -161,7 +174,7 @@ function authority(store: AgentStore, workspace: string, timeout = 300_000) {
   function sync(board: Board) {
     const version = contentVersion(board);
     for (const [source, target] of sources) {
-      if (board.blocks.some(b => b.blockId === source)) {
+      if (source === canvasSource || board.blocks.some(b => b.blockId === source)) {
         engine.syncProtection(target, version, locked(board));
       } else {
         engine.syncProtection(target, version, false);
@@ -194,6 +207,7 @@ function authority(store: AgentStore, workspace: string, timeout = 300_000) {
 }
 
 export function generationService(workspace: string, project: Project, factory = desktopRuntime, machineRoot = workspace) {
+  const chat = conversation();
   const candidates = gallery(workspace, project);
   let runtime: Runtime | undefined;
   let state: ReturnType<typeof authority> | undefined;
@@ -201,6 +215,18 @@ export function generationService(workspace: string, project: Project, factory =
   let stage = '';
   let closed = false;
   let pending: { approval: string; until: number; run: Decision; change?: (change: Change) => Promise<unknown> } | undefined;
+  type Confirmation = { approval: string; canceled: boolean; submitted?: { requestId: string; retain(): void } };
+  let confirming: Confirmation | undefined;
+  // Install the withdrawal action only after the durable billing fence has
+  // succeeded, in the same synchronous turn as the adapter's actual send.
+  function trackSubmission(requestId: string, gate: SubmissionGate, retain: () => void): SubmissionGate {
+    const decision = confirming;
+    return claim => {
+      if (!decision || decision !== confirming || decision.canceled) throw approvalRequired();
+      gate(claim);
+      decision.submitted = { requestId, retain };
+    };
+  }
   let expiry: ReturnType<typeof setTimeout> | undefined;
   function invalidate() {
     clearTimeout(expiry);
@@ -237,9 +263,15 @@ export function generationService(workspace: string, project: Project, factory =
   // A timed-out submit still owns the only callback for its validated image.
   // Keep it until settlement. The observer never submits, reviews or adopts.
   const lateTasks = new Set<Promise<void>>();
+  const lateConfirmations = new Map<string, Confirmation>();
   const lateFailures = new Set<string>();
   function follow(requestId: string, work: Promise<void>) {
-    const task = work.catch(() => { lateFailures.add(requestId); }).finally(() => lateTasks.delete(task));
+    const decision = confirming;
+    if (decision?.submitted?.requestId === requestId) lateConfirmations.set(decision.approval, decision);
+    const task = work.catch(() => { lateFailures.add(requestId); }).finally(() => {
+      lateTasks.delete(task);
+      if (decision) lateConfirmations.delete(decision.approval);
+    });
     lateTasks.add(task);
   }
 
@@ -292,33 +324,215 @@ export function generationService(workspace: string, project: Project, factory =
           const bytes = await readSafe(file);
           await recovery.inspect({ bytes, baseline, sha256: output.hash });
           const clean = recovery.candidate(output.hash);
-          if ((await sharp(clean.bytes).metadata()).format !== outputFormat) throw unsupported();
+          await verifyCandidatePng(clean.bytes);
           await candidates.register({ schemaVersion: 1, id: slot, createdAt: new Date().toISOString(), base,
             inputs: [], intent, execution, ...output, reviewInput: output.hash, reader: input.reader,
             writer: input.writer }, clean.bytes);
         }
         stage = 'generate';
-        const receipt = await ledger.verifyImage(scope, evidence.generation, async () => {
-          const result = await hub.run(request);
+        const receipt = await ledger.verifyImage(scope, evidence.generation, async submitted => {
+          const result = await hub.run(request, trackSubmission(requestId, submitted, () => ledger.cancel(requestId)));
+          if (result.reason === 'codex_auth_binding_failed') return { preflight: result.reason };
           image = result.candidate;
           if (result.status === 'pending_verification') return undefined;
           return { requestId, results: [image ? { slot, status: 'success', sha256: image.hash } : { slot, status: 'failed' }] };
         }, completion => {
           late = true;
-          follow(requestId, completion.then(async settled => { if (settled?.status === 'completed') await keep(); }));
+          follow(requestId, completion.then(async settled => { if (settled?.results.some(r => r.status === 'success')) await keep(); }));
         });
-        if (late || receipt.status !== 'completed') return { status: late ? 'pending_verification' : receipt.status, requestId };
+        if (late || !receipt.results.some(r => r.status === 'success')) return { status: late ? 'pending_verification' : receipt.status, requestId, reason: receipt.reason };
         await keep();
         return { status: 'image_verified', requestId };
       }) };
   }
 
-  async function preview(input: Extract<z.infer<typeof command>, { operation: 'preview' }>) {
+  async function submitDrawing(options: {
+    service: ReturnType<typeof authority>; submission: Submission; target: Target; source: string;
+    manifest: Candidate['inputs']; guard: ApprovalGuard; approval?: { challenge: string };
+    readerName: Candidate['reader']; writer: ExecutionAdapter; recovery: TamperRecovery; baseline: string;
+    intent: string; live(): boolean; draw(prompt: string, submitted: SubmissionGate): Promise<Result>;
+    legacy?(): Promise<Result>;
+  }) {
+    const { service, submission, target, source, manifest, guard, approval, readerName, writer, recovery,
+      baseline, intent, live, draw, legacy } = options;
+    const { ledger, engine, versions } = service;
+    const { plan } = submission;
+    const { requestId, slots: [id], executionVersion: execution, rulesVersion: base } = submission.execution;
+    let result: Result | undefined;
+    let timedOut = false;
+    async function register(candidate: NonNullable<Result['candidate']>) {
+      const { file, ...output } = candidate;
+      try {
+        const bytes = await readSafe(file);
+        await recovery.inspect({ baseline, bytes, sha256: output.hash });
+        const image = recovery.candidate(output.hash);
+        await verifyCandidatePng(image.bytes);
+        if (approval) {
+          engine.receiver(requestId, id, 'cli')(output.hash);
+        } else if (!confirming?.canceled) calibrationImages.set(id, output.hash);
+        recovery.beforeSubmit();
+        const entry: Candidate = { schemaVersion: 1, id, createdAt: new Date().toISOString(),
+          base, inputs: manifest.map(({ id, role, crop, assetId, source, hash }) =>
+            ({ id, role, crop, assetId, source, hash })), intent, execution, event: output.event, hash: output.hash,
+          width: output.width, height: output.height, reader: readerName, writer: 'codex-image-generation',
+          reviewInput: output.hash };
+        await candidates.register(entry, image.bytes);
+        registered.set(id, digest(JSON.stringify(entry)));
+      } catch (error) {
+        if (approval) engine.cancel(requestId);
+        ledger.release(requestId);
+        throw error;
+      }
+    }
+    if (approval) {
+      await versions.intent(intent);
+      await versions.execution(execution);
+      guard.decide(approval.challenge, true);
+      const current = profile(writer);
+      const receipt = await ledger.submit({ ...submission, evidence: current }, guard, {
+        ...submission.execution, generation: current.generation,
+        adapterPreflight: true,
+        async submit(prepared, submitted) {
+          result = await draw(prepared.prompt, trackSubmission(requestId, submitted, () => {
+            engine.cancel(requestId);
+            ledger.cancel(requestId);
+          }));
+          if (result.reason === 'codex_auth_binding_failed') return { preflight: result.reason };
+          if (result.status === 'pending_verification') return undefined;
+          return { requestId, results: [result.candidate
+            ? { slot: id, status: 'success', sha256: result.candidate.hash }
+            : { slot: id, status: 'failed' }] };
+        },
+        // AgentHub already asks the bound adapter on an ambiguous submit.
+        async lookup() { return undefined; },
+      }, { recovery, onTimeout(completion) {
+        timedOut = true;
+        engine.cancel(requestId);
+        follow(requestId, completion.then(async settled => {
+          if (settled?.results.some(r => r.status === 'success') && result?.candidate) await register(result.candidate);
+        }).finally(() => ledger.release(requestId)));
+      }, beforeSubmit() {
+        if (!live() || closed) throw approvalRequired();
+        engine.begin(submission, true);
+        service.runs.set(requestId, { target, slot: id, source });
+      } }).catch(error => {
+        ledger.release(requestId);
+        throw error;
+      });
+      if (timedOut) return { done: { status: 'pending_verification', requestId } };
+      if (!receipt.results.some(r => r.status === 'success')) {
+        ledger.release(requestId);
+        recovery.beforeSubmit();
+        return { done: { status: receipt.status, reason: receipt.reason } };
+      }
+    } else {
+      // Explicit single-use calibration offer for injected legacy adapters.
+      if (!legacy || !calibration.delete(writer.tool.key)) throw unsupported();
+      result = await legacy();
+    }
+    if (!result?.candidate) return { done: { status: result?.status ?? 'pending_verification' } };
+    const output = result.candidate;
+    await register(output);
+    if (confirming?.canceled) return { done: { status: 'submitted', requestId } };
+    const actual = result.actualModel;
+    const comparison = modelComparison(plan, actual && actual !== 'unknown' && /^[\w.-]{1,80}$/.test(actual)
+      ? { model: { verified: true, value: actual } } : undefined);
+    return { output, comparison };
+  }
+
+  async function direct(board: Board, prompt: string, session: () => boolean) {
+    if (locked(board)) throw new AuthorityError('locked', '画布或图层已锁定，请先解锁再生图');
+    let host: Runtime;
+    let writer: ExecutionAdapter;
+    try {
+      host = runtime ??= factory(machineRoot);
+      writer = host.writer ? await host.writer() : (await host.adapters('codex-vision')).writer;
+      if (writer.id !== 'codex-image-generation' || !writer.tool.key) throw unsupported();
+    } catch { throw new AuthorityError('unsupported', '请检查本机 Codex 安装、登录和生图配置'); }
+    const evidence = profile(writer);
+    const raster = evidence.capabilities.raster;
+    if (raster === 'unsupported') throw unsupported();
+    const firstVerification = raster !== 'verified';
+    const purpose = firstVerification ? 'verify' : 'create';
+    const service = state ??= authority(host.store, machineRoot, host.billingTimeoutMs);
+    const { versions, engine } = service;
+    const base = contentVersion(board);
+    const slot = randomUUID();
+    const recipient = writer.recipient;
+    const { recovery, baseline, isHead } = await protect(workspace, board, []);
+    const staged = versions.stageDrawing({
+      projectId, boardId, group: 'canvas', rulesVersion: base, task: prompt, selection: [],
+      hardLocks: [], activePreferences: [], copySlots: [], aspectRatio: { width: 1, height: 1 },
+      skill: { id: 'canvas', version: 'v1' }, template: null, checklist: ['imageGeneration'], transparent: false,
+    }, {
+      adapterId: writer.id, requested: { model, tier: 'unknown' },
+      actual: { model: 'unknown', tier: 'unknown' }, finalPrompt: prompt,
+      parameterMapping: { size: { aspectRatio: '1:1' }, inputs: [], transparent: false },
+      previousExecutionVersionId: null, promptDiff: [], outputSlots: [slot], candidateCount: 1, cost: 'unknown',
+      authorizationScope: { recipient, inputs: [], count: 1, tier: 'unknown', cost: 'unknown' },
+    });
+    const { intent, execution, requestId } = staged;
+    if (project.currentVersion() !== board.board.updatedAt) throw stale();
+    const target = service.track(board, canvasSource);
+    const submission: Submission = {
+      execution: { ...target, requestId, slots: [slot], group: 'background', inputHash: engine.read(target)!.versions.linked,
+        rulesVersion: base, executionVersion: execution, recipient, tool: writer.id, identity: evidence.identity,
+        generation: evidence.generation, mode: 'managed', cost: 'unknown' },
+      plan: { original: prompt, final: prompt, locks: [], model, tier: 'unknown', transparent: false },
+      images: [], evidence, ...(firstVerification && { firstDrawing: true }),
+    };
+    const guard = new ApprovalGuard();
+    const approval = guard.preview(submission);
+    const request: Request = {
+      projectId, boardId, requestId, slot, group: 'canvas', rulesVersion: base, intentVersion: intent,
+      executionVersion: execution, adapter: writer.id, role: 'execution', model, prompt, images: [],
+      transparent: false, purpose, cost: 'unknown',
+    };
+    const expected = approvalFor(request, writer).fingerprint;
+    function check() {
+      if (!session() || closed) throw approvalRequired();
+      if (project.currentVersion() !== board.board.updatedAt || !isHead()) throw stale();
+      const current = profile(writer);
+      if (writer.id !== request.adapter || current.generation !== evidence.generation ||
+        current.capabilities.raster !== raster || approvalFor(request, writer).fingerprint !== expected) throw approvalRequired();
+      recovery.beforeSubmit();
+    }
+    check();
+    return { step: 'generate', writer: recipient, model, prompt, count: 1, cost: 'unknown', inputs: [],
+      firstVerification, purpose, intent, execution, requestId, approval: offer(async live => {
+        check();
+        if (!live()) throw approvalRequired();
+        await staged.confirm();
+        check();
+        const drawing = await submitDrawing({ service, submission, target, source: canvasSource, manifest: [],
+          guard, approval, writer, readerName: null, recovery, baseline, intent, live,
+          async draw(text, submitted) {
+            check();
+            if (text !== prompt || !live()) throw approvalRequired();
+            const hub = new AgentHub(host.store, async scope => {
+              check();
+              return live() && scope.fingerprint === expected ? expected : undefined;
+            });
+            hub.registerExecution({ ...writer, outputFormat, generate: turn => writer.generate({ ...turn, submitted() {
+              check();
+              if (!live()) throw approvalRequired();
+              turn.submitted();
+            } }) });
+            stage = 'generate';
+            return hub.run(request, submitted);
+          } });
+        return drawing.done ?? { status: 'unreviewed', comparison: drawing.comparison };
+      }) };
+  }
+
+  async function preview(input: Extract<z.infer<typeof command>, { operation: 'preview' }>, session: () => boolean) {
     const board = await project.snapshot();
     if (input.version !== board.board.updatedAt) throw stale();
     const inputs = selected(board, input.selection);
     const verify = input.mode === 'verify';
-    if (verify ? !(await checkTargets(inputs)) : !input.text) throw new AuthorityError('invalid_input', '请核对输入');
+    if (verify ? inputs.length !== 2 || !(await checkTargets(inputs)) : !input.text) throw new AuthorityError('invalid_input', '请核对输入');
+    if (!inputs.length) return direct(board, input.text, session);
+    if (!input.reader) throw new AuthorityError('invalid_input', '请选择理解层');
     const host = runtime ??= factory(machineRoot);
     const { store } = host;
     const pair = await host.adapters(input.reader);
@@ -353,7 +567,7 @@ export function generationService(workspace: string, project: Project, factory =
       const { recovery, baseline } = await protect(workspace, board, manifest);
       if (closed || !active()) throw approvalRequired();
       const service = state ??= authority(store, machineRoot, host.billingTimeoutMs);
-      const { ledger, engine, versions } = service;
+      const { engine, versions } = service;
       const locks = manifest.filter(i => i.role === '锁定主体').map(i =>
         ({ kind: 'subject' as const, id: i.id, constraint: '保留锁定主体' }));
       const intent = (await versions.confirmIntent({
@@ -365,7 +579,7 @@ export function generationService(workspace: string, project: Project, factory =
       })).intentVersionId;
       await save('-inputs', { intent, base, reader: reader.id, requested, manifest });
       const run = async (step: 'read' | 'generate' | 'review' | 'calibrate', pair: Pair, prompt: string,
-        images: Request['images'], execution: string, live: () => boolean, requestId = id + '-' + step) => {
+        images: Request['images'], execution: string, live: () => boolean, requestId = id + '-' + step, submitted?: SubmissionGate) => {
         const drawing = step === 'generate' || step === 'calibrate';
         const adapter = drawing ? pair.writer : pair.reader;
         const request: Request = {
@@ -389,12 +603,15 @@ export function generationService(workspace: string, project: Project, factory =
               approvalFor(request, adapter).fingerprint !== expected) throw approvalRequired();
             recovery.beforeSubmit();
             turn.submitted();
+            if (confirming && (step === 'read' || step === 'calibrate')) {
+              confirming.submitted = { requestId, retain: () => calibrationImages.delete(id) };
+            }
           } };
         }
         hub.registerUnderstanding({ ...pair.reader, analyze: turn => pair.reader.analyze(checked(turn)) });
         hub.registerExecution({ ...pair.writer, outputFormat, generate: turn => pair.writer.generate(checked(turn)) });
         stage = step;
-        return hub.run(request);
+        return hub.run(request, submitted);
       };
       if (reader.tool.key !== readerKey || writer.tool.key !== writerKey || reader.recipient !== details.reader
         || writer.recipient !== details.writer || (!verify && !probe && profile(writer).capabilities.raster !== 'verified')) {
@@ -402,6 +619,7 @@ export function generationService(workspace: string, project: Project, factory =
       }
       const read = await run('read', pair, prompt, images, intent, active);
       if (!read.text) return { status: read.status };
+      if (!active() || closed) return { status: 'submitted' };
       const text = opinion(read.text);
       if (!text) throw new Error('Empty text');
       await save('-answer', { intent, hash: digest(text) });
@@ -469,79 +687,12 @@ export function generationService(workspace: string, project: Project, factory =
             if (reader.tool.check(JSON.stringify(['understanding', readerName, visionModel(readerName)])).vision !== 'verified') {
               throw unsupported();
             }
-            let result: Awaited<ReturnType<typeof run>> | undefined;
-            let timedOut = false;
-            async function register(candidate: NonNullable<Awaited<ReturnType<typeof run>>['candidate']>) {
-              const { file, ...output } = candidate;
-              try {
-                const bytes = await readSafe(file);
-                await recovery.inspect({ baseline, bytes, sha256: output.hash });
-                const image = recovery.candidate(output.hash);
-                if ((await sharp(image.bytes).metadata()).format !== outputFormat) throw new AuthorityError('invalid_artifact', '请核对图片');
-                if (approval) {
-                  engine.receiver(requestId, id, 'cli')(output.hash);
-                } else calibrationImages.set(id, output.hash);
-                recovery.beforeSubmit();
-                const entry: Candidate = { schemaVersion: 1, id, createdAt: new Date().toISOString(),
-                  base, inputs: manifest.map(({ id, role, crop, assetId, source, hash }) =>
-                    ({ id, role, crop, assetId, source, hash })), intent, execution, event: output.event, hash: output.hash,
-                  width: output.width, height: output.height, reader: readerName, writer: 'codex-image-generation',
-                  reviewInput: output.hash };
-                await candidates.register(entry, image.bytes);
-                registered.set(id, digest(JSON.stringify(entry)));
-              } catch (error) {
-                if (approval) engine.cancel(requestId);
-                ledger.release(requestId);
-                throw error;
-              }
-            }
-            if (approval) {
-              await versions.intent(intent);
-              await versions.execution(execution);
-              guard.decide(approval.challenge, true);
-              const current = profile(writer);
-              const receipt = await ledger.submit({ ...submission, evidence: current }, guard, {
-                ...submission.execution, generation: current.generation,
-                async submit(prepared) {
-                  result = await run('generate', pair, prepared.prompt, [], execution, live, requestId);
-                  if (result.status === 'pending_verification') return undefined;
-                  return { requestId, results: [result.candidate
-                    ? { slot: id, status: 'success', sha256: result.candidate.hash }
-                    : { slot: id, status: 'failed' }] };
-                },
-                // AgentHub already asks the bound adapter on an ambiguous submit.
-                async lookup() { return undefined; },
-              }, { recovery, onTimeout(completion) {
-                timedOut = true;
-                engine.cancel(requestId);
-                follow(requestId, completion.then(async settled => {
-                  if (settled?.status === 'completed' && result?.candidate) await register(result.candidate);
-                }).finally(() => ledger.release(requestId)));
-              }, beforeSubmit() {
-                if (!live() || closed) throw approvalRequired();
-                engine.begin(submission, true);
-                service.runs.set(requestId, { target, slot: id, source: inputs[0].id });
-              } }).catch(error => {
-                ledger.release(requestId);
-                throw error;
-              });
-              if (timedOut) return { status: 'pending_verification', requestId };
-              if (receipt.status !== 'completed') {
-                ledger.release(requestId);
-                recovery.beforeSubmit();
-                return { status: receipt.status };
-              }
-            } else {
-              // Explicit single-use calibration offer for injected legacy adapters.
-              if (!probe || !calibration.delete(writerKey)) throw unsupported();
-              result = await run('calibrate', pair, plan.final, [], execution, live, requestId);
-            }
-            if (!result?.candidate) return { status: result?.status ?? 'pending_verification' };
-            const output = result.candidate;
-            await register(output);
-            const actual = result.actualModel;
-            const comparison = modelComparison(plan, actual && actual !== 'unknown' && /^[\w.-]{1,80}$/.test(actual)
-              ? { model: { verified: true, value: actual } } : undefined);
+            const drawing = await submitDrawing({ service, submission, target, source: inputs[0].id, manifest,
+              guard, approval, readerName, writer, recovery, baseline, intent, live,
+              draw: (prompt, submitted) => run('generate', pair, prompt, [], execution, live, requestId, submitted),
+              legacy: probe ? () => run('calibrate', pair, plan.final, [], execution, live, requestId) : undefined });
+            if (drawing.done) return drawing.done;
+            const { output, comparison } = drawing;
             // The approved review is limited to this exact image, once.
             try {
               const bytes = await candidates.image(id);
@@ -569,18 +720,24 @@ export function generationService(workspace: string, project: Project, factory =
     }) };
   }
 
-  async function adopt(id: string, version: string, active: () => boolean, agent?: Agent) {
+  async function adopt(id: string, version: string, active: () => boolean, agent?: Agent, position?: z.infer<typeof point>) {
     const board = await project.snapshot();
     const record = (await candidates.list()).find(c => c.id === id);
-    if (record && !record.inputs.length) throw stale();
+    if (record && !record.inputs.length && record.reader !== null) throw stale();
     if (!record) throw new AuthorityError('unknown_target', '候选不存在');
     const service = state;
     const run = service && [...service.runs.values()].find(r => r.slot === id);
-    if (run && run.source !== record.inputs[0].id) throw stale();
-    const target = run?.target ?? scopeOf(record.inputs[0].id);
+    const source = record.inputs[0]?.id ?? canvasSource;
+    if ((run && run.source !== source) || (source === canvasSource && !run)) throw stale();
+    const target = run?.target ?? scopeOf(source);
     guardCommand(agent ?? human(target), { ...target, kind: 'adopt', group: 'background',
       expected: digest(version), candidateId: record.hash },
     { ...target, version: digest(board.board.updatedAt), locked: locked(board) });
+    // Do not let a concurrent UI request reserve a still-withdrawable slot
+    // during publication or the optional review.
+    if (confirming?.submitted && service?.runs.get(confirming.submitted.requestId)?.slot === id) {
+      throw new AuthorityError('request_conflict', '请求仍在处理中，请等待结果');
+    }
     const find = () => service?.engine.candidates().find(c => c.slot === id && c.sha256 === record.hash);
     const candidate = find();
     // Disk summaries alone never restore live admission rights after restart.
@@ -598,7 +755,7 @@ export function generationService(workspace: string, project: Project, factory =
     let result: Board;
     try {
       if (!valid()) throw stale();
-      result = await candidates.adopt(id, version, valid, record.hash);
+      result = await candidates.adopt(id, version, valid, record.hash, position);
     } catch (error) {
       reservation?.finish(false);
       if (error instanceof PublicationPending) {
@@ -610,12 +767,13 @@ export function generationService(workspace: string, project: Project, factory =
     reservation?.finish(true);
     calibrationImages.delete(id);
     service.sync(result);
+    chat.remember(result.blocks.at(-1)!.blockId);
     return result;
   }
 
   return {
     image: candidates.image, invalidate,
-    sync(board: Board) { state?.sync(board); },
+    sync(board: Board, focus?: string) { state?.sync(board); if (focus) chat.remember(focus); },
     assignment(requestId: string, channel: Agent['channel']) {
       if (!state || closed) throw new AuthorityError('forbidden', '未分配的任务');
       return state.assignment(requestId, channel);
@@ -636,7 +794,7 @@ export function generationService(workspace: string, project: Project, factory =
         const adoptable = list.filter(c => !c.stale && !c.adopted && registered.has(c.id)
           && (eligible.get(c.id) ?? calibrationImages.get(c.id)) === c.hash).map(c => c.id);
         const records = await Promise.all(list.map(async record => {
-          if (!record.inputs.length) return { ...record, stale: true, verification: true };
+          if (!record.inputs.length && record.reader !== null) return { ...record, stale: true, verification: true };
           if (!record.reviewHash) return record;
           try {
             const local = JSON.parse((await readSafe(localOpinion(machineRoot, record.id))).toString());
@@ -662,7 +820,17 @@ export function generationService(workspace: string, project: Project, factory =
         } finally { busy = false; }
       }
       if (input.operation === 'samples') return samples();
-      if (input.operation === 'adopt') return adopt(input.id, input.version, active, agent);
+      if (input.operation === 'adopt') return adopt(input.id, input.version, active, agent, input.position);
+      const decisionToCancel = input.operation === 'decline'
+        ? (confirming?.approval === input.approval ? confirming : lateConfirmations.get(input.approval)) : undefined;
+      if (decisionToCancel) {
+        const decision = decisionToCancel;
+        if (!decision.canceled) {
+          decision.canceled = true;
+          decision.submitted?.retain();
+        }
+        return decision.submitted ? { status: 'submitted', requestId: decision.submitted.requestId } : { status: 'declined' };
+      }
       if (busy) throw new AuthorityError('request_conflict', '正在执行，请勿重复提交');
       // A delayed decline for an older preview cannot cancel a newer offer.
       if ('approval' in input && pending?.approval !== input.approval) throw approvalRequired();
@@ -670,16 +838,34 @@ export function generationService(workspace: string, project: Project, factory =
       const approved = pending;
       invalidate();
       try {
+        if (input.operation === 'chat') {
+          const board = await project.snapshot();
+          if (input.version !== board.board.updatedAt) throw stale();
+          const ids = new Set(board.blocks.map(b => b.blockId));
+          if (input.selected.some(id => !ids.has(id))) throw stale();
+          const records = await candidates.list();
+          const eligible = new Set(state?.engine.candidates().filter(c =>
+            c.status === 'awaiting_adoption' && registered.has(c.slot)).map(c => c.slot));
+          return chat.route(input, board, records, eligible);
+        }
         if (input.operation === 'verify-image') return await verifyImage(input);
-        if (input.operation === 'preview') return await preview(input);
+        if (input.operation === 'preview') return await preview(input, active);
         if (!approved || approved.approval !== input.approval || approved.until <= Date.now()) throw approvalRequired();
         if (input.operation === 'decline') return { status: 'declined' };
         if (input.operation === 'switch') {
           if (!approved.change) throw approvalRequired();
           return await approved.change(input.change);
         }
-        return await approved.run(active);
+        const decision: Confirmation = { approval: input.approval, canceled: false };
+        confirming = decision;
+        const result = await approved.run(() => active() && !decision.canceled && Date.now() < approved.until);
+        if (decision.canceled && decision.submitted) {
+          invalidate();
+          return { status: 'pending_verification', requestId: decision.submitted.requestId };
+        }
+        return result;
       } finally {
+        confirming = undefined;
         stage = '';
         busy = false;
       }

@@ -3,6 +3,7 @@ import { open, realpath, rm } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { within } from '../../../desktop/platform/cli';
 import sharp from 'sharp';
+import { verifyCandidatePng } from '../portable/project-contract';
 import type { Discovered } from './discovery';
 import { AgentStore, digest, type AcpReason, type Capability, type Reason, type Status } from './store';
 
@@ -39,6 +40,9 @@ export interface Approval {
 // Explicit provider denial invalidates evidence even before turn submission.
 // Local setup failures and user cancellation do not prove capability loss.
 export class PreflightDenied extends Error {}
+export class LoginBindingDenied extends PreflightDenied {
+  constructor() { super('codex_auth_binding_failed'); }
+}
 
 // No provider exception message or protocol payload reaches a receipt.
 export class AcpFailure extends PreflightDenied {
@@ -136,6 +140,7 @@ async function decode(event: ImageEvent, run: Run, needed: Feature[], approval: 
   const { format, pages } = await image.metadata();
   if (!['png', 'jpeg', 'webp'].includes(format) || (requiredFormat && format !== requiredFormat)
     || (pages ?? 1) !== 1) throw new Error('Invalid raster');
+  if (format === 'png') await verifyCandidatePng(bytes);
   const { info, data } = await image.ensureAlpha().raw().toBuffer({ resolveWithObject: true });
   if (!data.length || !info.width || !info.height) throw new Error('Empty image');
   let visible = false;
@@ -148,6 +153,9 @@ async function decode(event: ImageEvent, run: Run, needed: Feature[], approval: 
   if (!visible || (run.request.transparent && !transparent)) throw new Error('Invalid pixels');
   return { bytes, hash, format, width: info.width, height: info.height };
 }
+
+// The billing fence runs synchronously before the durable request claim.
+export type SubmissionGate = (claim: () => void) => void;
 
 export class AgentHub {
   private understanding = new Map<string, UnderstandingAdapter>();
@@ -176,7 +184,7 @@ export class AgentHub {
 
   cancel(id: string) { this.active.get(id)?.abort(); }
 
-  async run(raw: Request): Promise<Result> {
+  async run(raw: Request, onSubmission?: SubmissionGate): Promise<Result> {
     const reader = raw.role === 'understanding' ? this.understanding.get(raw.adapter) : undefined;
     const writer = raw.role === 'execution' ? this.execution.get(raw.adapter) : undefined;
     const adapter = reader ?? writer;
@@ -247,7 +255,14 @@ export class AgentHub {
           if (submitted) throw new Error('Repeated submission');
           if (check()) throw new Error('Capability changed');
           if (existsSync(run.turn.output) && readdirSync(run.turn.output).length) throw new Error('Stale output');
-          if (!this.store.claim(requestId, approval.fingerprint)) throw new Error('Already submitted');
+          let claimed = false;
+          const claim = () => {
+            if (!this.store.claim(requestId, approval.fingerprint)) throw new Error('Already submitted');
+            claimed = true;
+          };
+          if (onSubmission) onSubmission(claim);
+          else claim();
+          if (!claimed) throw new Error('Missing submission claim');
           submitted = true;
           submittedAt = Date.now();
           this.store.record(requestId, role, start, 'submitted', 'authorized');
@@ -277,6 +292,9 @@ export class AgentHub {
         return finish('candidate_ready', 'accepted', { candidate: { file, ...meta, event: digest(event.eventId) },
           actualModel: event.actualModel || 'unknown' });
       } catch (error) {
+        if (!submitted && error instanceof LoginBindingDenied) {
+          return finish('pre_submit_failed', 'codex_auth_binding_failed', { reason: 'codex_auth_binding_failed' });
+        }
         const diagnostic = error instanceof AcpFailure ? error.reason : undefined;
         const denied = !submitted && error instanceof PreflightDenied;
         const duplicate = !submitted && this.store.hasClaim(requestId);

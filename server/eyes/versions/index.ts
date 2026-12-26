@@ -105,11 +105,15 @@ export class VersionStore {
     return schema.parse(fields);
   }
 
-  async confirmIntent(raw: IntentInput): Promise<IntentVersion> {
+  private intentRecord(raw: IntentInput): IntentVersion {
     const value = confirmed.parse({ ...intent.parse(raw), schemaVersion: 1, createdAt: new Date().toISOString(), confirmed: true });
     const key = digest(JSON.stringify(value));
-    const record = freeze({ ...value, intentVersionId: key, fingerprint: key });
-    await append(this.path('intent', key), record);
+    return freeze({ ...value, intentVersionId: key, fingerprint: key });
+  }
+
+  async confirmIntent(raw: IntentInput): Promise<IntentVersion> {
+    const record = this.intentRecord(raw);
+    await append(this.path('intent', record.intentVersionId), record);
     return record;
   }
 
@@ -118,17 +122,40 @@ export class VersionStore {
     return freeze({ ...value, intentVersionId: key, fingerprint: key });
   }
 
-  async saveExecution(raw: Frozen<ExecutionInput>): Promise<ExecutionVersion> {
+  private executionRecord(raw: Frozen<ExecutionInput>): ExecutionVersion {
     const value = plan.parse({ ...execution.parse(raw), schemaVersion: 1, createdAt: new Date().toISOString() });
+    const key = digest(JSON.stringify(value));
+    return freeze({ ...value, executionVersionId: key, fingerprint: key });
+  }
+
+  private async publishExecution(value: ExecutionVersion) {
     await this.intent(value.intentVersionId);
     if (value.previousExecutionVersionId) {
       const previous = await this.execution(value.previousExecutionVersionId);
       if (previous.intentVersionId !== value.intentVersionId) throw new Error('Different intent');
     }
-    const key = digest(JSON.stringify(value));
-    const record = freeze({ ...value, executionVersionId: key, fingerprint: key });
-    await append(this.path('execution', key), record);
-    return record;
+    await append(this.path('execution', value.executionVersionId), value);
+    return value;
+  }
+
+  async saveExecution(raw: Frozen<ExecutionInput>): Promise<ExecutionVersion> {
+    return this.publishExecution(this.executionRecord(raw));
+  }
+
+  // Freeze the exact scope for consent without publishing any prompt or binding.
+  stageDrawing(raw: IntentInput, drawing: Omit<ExecutionInput, 'intentVersionId'>) {
+    const intent = this.intentRecord(raw);
+    const execution = this.executionRecord({ ...drawing, intentVersionId: intent.intentVersionId });
+    if (execution.outputSlots.length !== 1) throw new Error('Expected one slot');
+    const requestId = randomUUID();
+    return {
+      intent: intent.intentVersionId, execution: execution.executionVersionId, requestId,
+      confirm: async () => {
+        await append(this.path('intent', intent.intentVersionId), intent);
+        await this.publishExecution(execution);
+        await this.bindRequest(execution.executionVersionId, 'execution', execution.outputSlots[0], requestId);
+      },
+    };
   }
 
   async execution(key: string): Promise<ExecutionVersion> {
@@ -145,10 +172,13 @@ export class VersionStore {
   }
 
   async bind(executionVersionId: string, role: 'understanding' | 'execution', slot: string) {
+    return this.bindRequest(executionVersionId, role, slot, randomUUID());
+  }
+
+  private async bindRequest(executionVersionId: string, role: 'understanding' | 'execution', slot: string, requestId: string) {
     const version = await this.execution(executionVersionId);
     await this.intent(version.intentVersionId);
     if (!version.outputSlots.includes(slot)) throw new Error('Unknown output slot');
-    const requestId = randomUUID();
     const record = freeze({ schemaVersion: 1, requestId, role, slot,
       intentVersionId: version.intentVersionId, executionVersionId });
     await append(join(this.agents.root, 'binding-' + requestId + '.json'), record);

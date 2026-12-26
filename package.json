@@ -179,10 +179,13 @@
     "eyes:t07:test": "tsc -p desktop && node --import tsx --test tests/eyes/t07-layer-switching.test.mjs",
     "eyes:t08:test": "tsc -p desktop && node --import tsx --test tests/eyes/t08-authority-a12-a13.test.mjs tests/eyes/t08-concurrency-a18.test.mjs tests/eyes/t08-recovery-billing-a19-a20.test.mjs",
     "eyes:t09:test": "tsc -p desktop && node --import tsx --test tests/eyes/t09-templates-prefs-a17.test.mjs",
+    "eyes:t28:kit:test": "node --import tsx --test tests/eyes/t28-roundtrip-kit.test.mjs",
     "eyes:t28:engine:test": "node --import tsx --test tests/eyes/t28-a42-a44.test.mjs",
     "eyes:t10:test": "node --import tsx --test tests/eyes/t10-a14-poster.test.mjs",
     "eyes:t11:test": "node --import tsx --test tests/eyes/t11-a15-a16-infographic.test.mjs",
     "eyes:t12:a21:test": "node --import tsx --test tests/eyes/t12-a21-wiring-recovery.test.mjs",
+    "eyes:t12:beta:test": "node --import tsx --test tests/eyes/t12-a23-mac-beta.test.mjs",
+    "eyes:t27:runtime:test": "node --import tsx --test tests/eyes/t27-win-runtime.test.mjs",
     "eyes:t27:test": "node --import tsx --test tests/eyes/t27-*.test.mjs"
   },
   "dependencies": {
@@ -202,6 +205,7 @@
     "@retake-tools/package-sdk": "file:vendor/package-toolchain/0.1.7/retake-tools-package-sdk-0.1.7.tgz",
     "@retake-tools/plugin-runtime": "file:vendor/package-toolchain/0.1.7/retake-tools-plugin-runtime-0.1.7.tgz",
     "@retake/plugin-api": "file:vendor/package-toolchain/0.1.7/retake-plugin-api-0.1.7.tgz",
+    "@xmldom/xmldom": "0.9.12",
     "@xyflow/react": "12.11.1",
     "ai": "^7.0.32",
     "lucide-react": "1.22.0",

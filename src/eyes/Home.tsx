@@ -27,8 +27,8 @@ export function Tabs({ home, active, projects, go, onHome }: {
 
 const pages = [['首页', House], ['项目', Folder], ['资产', Images], ['模板与偏好', SlidersHorizontal]] as const;
 
-export function Home({ projects, active, board, go, add }: {
-  projects: Sheet[]; active: Sheet; board: BoardSnapshot; go: Navigate; add(): void;
+export function Home({ projects, active, board, go, add, onWorks }: {
+  projects: Sheet[]; active: Sheet; board: BoardSnapshot; go: Navigate; add(): void; onWorks(): void;
 }) {
   const [page, setPage] = useState('首页');
   const [search, setSearch] = useState('');
@@ -38,7 +38,7 @@ export function Home({ projects, active, board, go, add }: {
   const matches = projects.filter(s => s.name.includes(search.trim()));
   return <section className="eyes-home">
     <nav>{pages.map(([label, Icon]) =>
-      <button key={label} aria-pressed={page === label} onClick={() => setPage(label)}><Icon size={17}/>{label}</button>)}</nav>
+      <button key={label} aria-pressed={page === label} onClick={() => label === '模板与偏好' ? onWorks() : setPage(label)}><Icon size={17}/>{label}</button>)}</nav>
     <div className="eyes-library"><div>
       {page === '首页' && <>
         <div className="eyes-start">
@@ -49,12 +49,11 @@ export function Home({ projects, active, board, go, add }: {
           <button title="添加图片" onClick={add}><Plus size={18}/></button>
           <input ref={field} placeholder="说出你的创意…" maxLength={500}
             onCompositionStart={() => ime.current.start()} onCompositionEnd={e => ime.current.end(e.timeStamp)}
-            onKeyDown={e => { if (ime.current.submit(e.nativeEvent)) create(); }}/>
-          <button className="eyes-primary" title="带着创意开始" onClick={create}><ArrowUp size={18}/></button>
+            onKeyDown={e => { if (ime.current.submit(e.nativeEvent)) { e.preventDefault(); create(); } }}/>
+          <button className="eyes-primary" title="带着创意新建画布" onClick={create}><ArrowUp size={18}/></button>
         </div>
       </>}
-      {page === '模板与偏好' ? <><h2>{page}</h2><p>暂无已保存的模板与偏好</p></>
-        : page === '资产' ? <><h2>{active.name} · 当前画布资产</h2><div className="eyes-grid">
+      {page === '资产' ? <><h2>{active.name} · 当前画布资产</h2><div className="eyes-grid">
           {board.blocks.filter(b => b.data.assetId).map(a => <button key={a.blockId} onClick={() => go('open', active.id)}>
             <img src={a.data.previewUrl} alt={a.data.title}/>{a.data.title}</button>)}
           <button onClick={add}><Plus size={20}/>导入素材</button></div></> : <>

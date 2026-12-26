@@ -108,7 +108,9 @@ async function checkChannels() {
 const probe = process.argv.find(arg => arg.startsWith('--eyes-internal-probe='))
 if (probe) {
   window.addEventListener('DOMContentLoaded', () => {
-    require('../src/eyes/native-probe.cjs')(probe.split('=')[1], ipcRenderer)
+    const mode = probe.split('=')[1]
+    const run = mode.startsWith('works-') ? require('../src/eyes/works-probe.cjs') : require('../src/eyes/native-probe.cjs')
+    run(mode, ipcRenderer)
       .catch(error => ipcRenderer.invoke('eyes:probe-end', [Number(error.message) || -1]))
   }, { once: true })
 }

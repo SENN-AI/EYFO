@@ -1,3 +1,4 @@
+import { crc32, deflateSync } from 'node:zlib'
 import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
@@ -12,6 +13,10 @@ import test from 'node:test'
 import sharp from 'sharp'
 import { startAuthority } from '../../server/eyes/local-authority-service.ts'
 import { boardId, projectId, candidateCommand, sessionHeader } from '../../server/eyes/routes.ts'
+import { openPoster } from '../../server/eyes/poster/index.ts'
+import { desktopWorks } from '../../server/eyes/works.ts'
+import { LoginBindingDenied } from '../../server/eyes/agents/hub.ts'
+import { createProject, createRegion, preferenceLibrary } from '../../server/eyes/preferences/index.ts'
 import { AgentStore, digest } from '../../server/eyes/agents/store.ts'
 import { ConcurrencyEngine } from '../../server/eyes/authority/concurrency-engine.ts'
 import { TamperRecovery } from '../../server/eyes/authority/tamper-recovery.ts'
@@ -19,7 +24,7 @@ import { approve, fixture as billingFixture, providerId, submission, target } fr
 import { operationError, post } from '../../src/eyes/workbench.ts'
 import { BillingLedger } from '../../server/eyes/authority/billing-ledger.ts'
 import { fileName } from '../../server/eyes/portable/path-guard.ts'
-import { openPortableProject } from '../../server/eyes/portable/project-contract.ts'
+import { openPortableProject, verifyCandidatePng } from '../../server/eyes/portable/project-contract.ts'
 import { savePortableProject, recoverToDirectory } from '../../server/eyes/portable/safe-store.ts'
 
 const png = color => sharp({ create: { width: 64, height: 32, channels: 3, background: color } }).png().toBuffer()
@@ -53,19 +58,27 @@ async function fixture(t) {
     const store = new AgentStore(root, [workspace])
     const cache = store.observe('execution', 'account')
     const profile = JSON.stringify(['execution', 'codex-image-generation', model])
-    cache.update({ raster: control.verified ? 'verified' : 'pending_verification' }, profile)
+    if (!control.persist) cache.update({ raster: control.verified ? 'verified' : 'pending_verification' }, profile)
     control.revoke = () => { store.observe('execution', null); store.observe('execution', 'account') }
     control.raster = () => cache.read(profile).raster
     return { store, approvalMs: control.approvalMs, billingTimeoutMs: control.billingTimeoutMs,
-      async close() {}, async adapters(id) {
-      const vision = store.observe(id, id)
-      vision.update({ vision: 'verified' }, JSON.stringify(['understanding', id,
+      async close() { control.closed?.() },
+      async writer() {
+        if (control.missing) throw Error(apiKey)
+        return (await this.adapters()).writer
+      },
+      async adapters(id) {
+      const vision = id && store.observe(id, id)
+      vision?.update({ vision: 'verified' }, JSON.stringify(['understanding', id,
         id === 'agy-understanding' ? 'gemini-4-neon' : model]))
       const status = 'pending_verification'
       const writer = { id: 'codex-image-generation', recipient: control.recipient, features: [], raster: 'native_tool',
         tool: { key: 'account', status, cache, check: cache.read },
         async generate(run) {
-          run.submitted()
+          if (control.bindingDenied) throw new LoginBindingDenied()
+          if (control.startup) await control.startup
+          control.synchronousStartup?.()
+          try { run.submitted() } finally { control.attempted?.() }
           calls.push(run.request.purpose)
           control.submitted = run.request
           if (control.unknown) throw Error(apiKey)
@@ -78,6 +91,7 @@ async function fixture(t) {
             actualModel: 'unknown', savedPath, evidence: [] }
         } }
       control.writer = writer
+      if (!id) return { writer }
       return { writer, reader: { id, recipient: 'offline-vision-' + id, tool: { key: id, status, cache: vision, check: vision.read },
         async analyze(run) {
           run.submitted()
@@ -102,13 +116,14 @@ async function fixture(t) {
     if (previous === undefined) delete process.env.EYES_WORKSPACE_ROOT
     else process.env.EYES_WORKSPACE_ROOT = previous
   })
-  async function restart(offline = false) {
+  async function restart(offline = false, ttlMs) {
     await stop()
-    service = await startAuthority(workspace, token, undefined, offline ? () => {
+    service = await startAuthority(workspace, token, ttlMs, offline ? () => {
       calls.push('unexpected-runtime')
       throw Error('Offline')
     } : factory)
     origin = 'http://127.0.0.1:' + service.port
+    control.expiresAt = service.expiresAt
   }
   await restart()
   const raw = (path, body, credential = token, source = origin) => fetch(origin + path, {
@@ -131,7 +146,7 @@ async function fixture(t) {
   const plan = async (extra = {}) => ({ operation: 'preview', reader: 'agy-understanding', mode: 'compose', text: task,
     version: await version(), selection: [{ id }], ...extra })
   const prepare = async extra => confirm(await call(generation, await plan(extra)))
-  return Object.assign(control, { raw, call, snapshot, version, edit, command, confirm, plan, prepare, restart, id,
+  return Object.assign(control, { raw, call, snapshot, version, edit, command, confirm, plan, prepare, restart, stop, id,
     issue: (requestId, channel) => service.issueAgentSession(requestId, channel) })
 }
 
@@ -194,6 +209,8 @@ test('HTTP | same guard for UI agent and CLI, only a bound receipt can enter the
     await denied(f.raw(generation, { ...adopt, actor: 'human' }, token), 'invalid_input')
     await denied(f.raw(generation, { operation: 'tools' }, token), 'forbidden')
     await denied(f.raw('/api/local/snapshot', undefined, token), 'forbidden')
+    await denied(f.raw('/api/eyes/works', { sheet: 'first', action: { op: 'init' } }, token), 'forbidden')
+    await denied(f.raw('/api/eyes/works?projectId=proj_eyes&boardId=board_eyes&sheet=first', undefined, token), 'forbidden')
     await denied(f.raw(canvas, { version, action: note }, token), 'wrong_scope')
     await denied(f.raw(candidateCommand, submit, token, 'https://outside.invalid'), 'forbidden')
     await denied(f.raw(candidateCommand, { ...submit, slot: randomUUID() }, token), 'forbidden')
@@ -1097,7 +1114,7 @@ test('P2 | startup with a paired newer head preserves both names, missing direct
 
 test('P2 | desk displays the local 507 message for navigation, preferences and export without trusting server text', async t => {
   const stub = t.mock.method(globalThis, 'fetch', async () => Response.json({ code: 'ENOSPC', error: apiKey }, { status: 507 }))
-  for (const [route, fallback] of [['library', '切换失败'], ['library', '组合未保存'], ['export', '无法导出']]) {
+  for (const [route, fallback] of [['library', '切换失败'], ['library', '组合未保存'], ['export', '无法导出'], ['works', '作品保存失败']]) {
     await assert.rejects(post(route, {}), error =>
       operationError(error, fallback) === '空间不足，写入失败。请释放空间后重试。')
     assert.equal(operationError(new Error(apiKey), fallback), fallback)
@@ -1307,7 +1324,7 @@ test('P2 | only 503 publication_pending displays fixed reopen and read-only reco
   const message = '版本发布待核实，已暂停写入。请重开画板核对，若仍为只读，请检查上一版与当前稿。'
   for (const [status, code] of [[503, 'publication_pending'], [503, 'other'], [403, 'publication_pending']]) {
     const stub = t.mock.method(globalThis, 'fetch', async () => Response.json({ code, error: apiKey }, { status }))
-    for (const route of ['canvas', 'generation', 'library']) {
+    for (const route of ['canvas', 'generation', 'library', 'works']) {
       await assert.rejects(post(route, {}), error => {
         assert.ok(!error.message.includes(apiKey))
         if (status === 503 && code === 'publication_pending') {
@@ -1343,4 +1360,1131 @@ test('P2 | a legacy board without an adopted digest only exposes its official ca
   const exported = await f.call('/api/eyes/export', { target: 'canvas', version })
   await sharp(join(f.workspace, 'exports', exported.name)).raw().toBuffer()
   assert.deepEqual(await readFile(join(f.boardRoot, saved.assets.at(-1).storageKey)), output)
+})
+
+test('Works | scope, paths, stale previews and redirected folders fail closed offline', async t => {
+  const f = await fixture(t)
+  await f.restart(true)
+  const path = '/api/eyes/works'
+  const query = '?projectId=proj_eyes&boardId=board_eyes&sheet=first'
+  const init = { sheet: 'first', action: { op: 'init' } }
+  await denied(f.raw(path, init, 'invalid'), 'unauthorized', 401)
+  await denied(f.raw(path, init, f.token, 'https://outside.invalid'), 'forbidden')
+  for (const url of [path, path + query + '&sheet=first', path + query + '&path=outside',
+    path + query.replace('board_eyes', 'other'), path + query.replace('first', randomUUID()),
+    path + '/%2e%2e%2foutside/preview.png' + query]) await denied(f.raw(url), 'forbidden')
+  for (const body of [{ ...init, projectId: 'other' }, { ...init, boardId: 'other' },
+    { ...init, sheet: randomUUID() }, { ...init, path: '../outside' },
+    { ...init, action: { op: 'poster', root: f.root } }]) assert.equal((await f.raw(path, body)).status, 403)
+  assert.equal((await f.call(path + query)).method, 'converge-diverge-v1')
+  const base = join(f.workspace, 'works')
+  await assert.rejects(fs.lstat(base), { code: 'ENOENT' })
+  const outside = join(f.root, 'outside')
+  await mkdir(outside)
+  await fs.symlink(outside, base, 'junction')
+  await denied(f.raw(path, init), 'forbidden')
+  await fs.unlink(base)
+  await f.call(path, init)
+  const action = { op: 'diagram', slots: 4, feedback: true, ratio: '2:1', text: '需求分析', head: null }
+  const { infographic } = await f.call(path, { sheet: 'first', action })
+  const preview = path + '/' + infographic.id + '/preview.png' + query
+  assert.equal((await f.raw(preview + '&version=1')).status, 200)
+  await denied(f.raw(preview + '&version=2'), 'stale_version')
+  await denied(f.raw(preview.replace(infographic.id, '0'.repeat(24))), 'forbidden')
+  await denied(f.raw(path, { sheet: 'first', action }), 'stale_version')
+  const root = join(base, infographic.id)
+  await fs.rename(root, join(f.root, 'safe'))
+  await fs.symlink(outside, root, 'junction')
+  await denied(f.raw(preview), 'forbidden')
+  await denied(f.raw(path, { sheet: 'first', action }), 'forbidden')
+  assert.deepEqual(await readdir(outside), [])
+  assert.deepEqual(f.calls, [])
+})
+
+const works = '/api/eyes/works'
+const query = '?projectId=proj_eyes&boardId=board_eyes&sheet=first'
+const diagram = { op: 'diagram', slots: 4, feedback: true, ratio: '2:1', text: '需求分析', head: null }
+const command = action => ({ sheet: 'first', action })
+
+test('Works | pending and newer projects isolate failures, preserve verified previews and recover only to a copy', async t => {
+  const f = await fixture(t)
+  await f.restart(true)
+  const save = action => f.call(works, command(action))
+  await save({ op: 'init' })
+  const { poster } = await save({ op: 'poster' })
+  const base = join(f.workspace, 'works')
+  const source = join(base, poster.id)
+  const preview = works + '/' + poster.id + '/preview.png' + query
+  const image = async () => {
+    const response = await f.raw(preview)
+    assert.equal(response.status, 200)
+    return Buffer.from(await response.arrayBuffer())
+  }
+  const bytes = await image()
+  const original = await readFile(join(source, 'manifest.json'))
+  const marker = join(source, '.eyes-99999-' + digest(original) + '.pending')
+  await writeFile(marker, original)
+  const pending = (await f.call(works + query)).poster
+  assert.equal(pending.code, 'pending')
+  assert.ok(pending.readOnly && pending.hasPreview && pending.canRecover)
+  assert.deepEqual(await image(), bytes)
+  const select = { op: 'select', head: poster.head, slot: 'A' }
+  await denied(f.raw(works, command(select)), 'forbidden')
+  const { infographic, poster: untouched } = await save(diagram)
+  assert.equal(untouched.code, 'pending')
+  assert.ok(infographic.verified)
+  const recover = { op: 'recover', kind: 'poster', head: poster.head }
+  await denied(f.raw(works, command({ ...recover, path: f.root })), 'invalid_input')
+  await denied(f.raw(works, command({ ...recover, head: '0'.repeat(64) })), 'stale_version')
+  assert.equal((await save(recover)).poster.verified, true)
+  assert.equal((await save(select)).poster.selected, 'A')
+  await f.restart(true)
+  assert.equal((await f.call(works + query)).poster.selected, 'A')
+  assert.deepEqual(await readFile(marker), original)
+  assert.deepEqual(await readFile(join(source, 'manifest.json')), original)
+  const target = join(base, infographic.id, 'manifest.json')
+  const view = works + '/' + infographic.id + '/preview.png' + query
+  const png = Buffer.from(await (await f.raw(view)).arrayBuffer())
+  const newer = JSON.parse(await readFile(target, 'utf8'))
+  newer.schemaVersion = 2
+  await writeFile(target, JSON.stringify(newer))
+  const state = await f.call(works + query)
+  assert.equal(state.infographic.code, 'newer_schema')
+  assert.ok(state.infographic.readOnly && state.infographic.hasPreview && !state.infographic.canRecover)
+  assert.deepEqual(Buffer.from(await (await f.raw(view)).arrayBuffer()), png)
+  await denied(f.raw(view.replace('preview.png', 'export.svg')), 'forbidden')
+  await denied(f.raw(works, command({ ...recover, kind: 'infographic', head: infographic.head })), 'forbidden')
+  const edited = await save({ op: 'title', head: state.poster.head, text: '静享每一刻' })
+  assert.equal(edited.poster.text, '静享每一刻')
+  assert.equal(edited.infographic.code, 'newer_schema')
+  assert.equal(await readFile(target, 'utf8'), JSON.stringify(newer))
+  await writeFile(target, 'broken')
+  const isolated = await save({ op: 'export', kind: 'poster', head: edited.poster.head })
+  assert.ok(isolated.exported.endsWith('.png'))
+  assert.equal(isolated.infographic.code, 'invalid_work')
+  assert.equal(isolated.infographic.hasPreview, false)
+  await denied(f.raw(view), 'forbidden')
+  assert.deepEqual(f.calls, [])
+})
+
+test('Works | movable snapshot without local library or font access and dedicated width preference', async t => {
+  const f = await fixture(t)
+  await f.restart(true)
+  const save = action => f.call(works, command(action))
+  const { templateId } = await save({ op: 'init' })
+  const { poster } = await save({ op: 'poster' })
+  const { infographic } = await save(diagram)
+  const svg = works + '/' + infographic.id + '/export.svg' + query
+  const original = await (await f.raw(svg)).text()
+  assert.match(original, /<svg/)
+  for (const name of ['eyes-templates', 'eyes-preferences']) await fs.rename(join(f.workspace, name), join(f.root, name))
+  await f.restart(true)
+  const read = nativeFs.readFileSync
+  try {
+    nativeFs.readFileSync = (file, ...args) => {
+      if (String(file).endsWith('.ttf')) throw Error('missing font')
+      return read(file, ...args)
+    }
+    syncBuiltinESMExports()
+    const state = await f.call(works + query)
+    assert.ok(state.poster.verified && state.infographic.verified)
+    const preview = works + '/' + poster.id + '/preview.png' + query
+    assert.equal((await f.raw(preview)).status, 200)
+    assert.equal((await f.raw(preview + '&slot=A')).status, 200)
+    await denied(f.raw(svg), 'forbidden')
+  } finally { nativeFs.readFileSync = read; syncBuiltinESMExports() }
+  await assert.rejects(fs.lstat(join(f.workspace, 'eyes-templates')), { code: 'ENOENT' })
+  assert.equal(await (await f.raw(svg)).text(), original)
+  assert.notEqual((await save({ op: 'init' })).templateId, templateId)
+  assert.equal(await (await f.raw(svg)).text(), original)
+  const a = await save({ op: 'remember', ratio: '2:1', previous: null })
+  const prefs = preferenceLibrary({ userData: f.workspace, projectRoots: [join(f.workspace, 'works')] })
+  const project = createProject('其他')
+  const region = createRegion(project, '颜色')
+  const run = prefs.beginRun({ project, regions: [region], scene: 'infographic' })
+  const note = run.annotate({ regionId: region.regionId, text: '颜色', parameters: { color: '#123456' } })
+  const other = await run.remember({ action: 'remember', annotationId: note.annotationId })
+  const b = await save({ op: 'remember', previous: a.previous, ratio: '1:1' })
+  assert.equal(b.remembered, '1:1')
+  const c = await save({ op: 'revoke', previous: b.previous })
+  assert.equal(c.previous, null)
+  assert.equal((await save({ op: 'remember', ratio: '2:1', previous: null })).remembered, '2:1')
+  assert.deepEqual(await prefs.get(other.preferenceId), other)
+  const changed = await save({ ...diagram, head: infographic.head, slots: 6 })
+  assert.equal(changed.infographic.slots, 6)
+  const projectData = await openPortableProject(join(f.workspace, 'works', infographic.id))
+  assert.equal(projectData.manifest.versions.at(-1).template.templateId, templateId)
+  assert.deepEqual(f.calls, [])
+})
+
+test('Works | the last T28 checkpoint can veto a fully staged revision without changing any original', async t => {
+  const { root, old, next } = await portable(t)
+  const before = await readdir(root)
+  let active = true
+  const result = await savePortableProject(root, { ...next, active: () => active, checkpoint(stage) {
+    if (stage === 'before_commit') active = false
+  } })
+  assert.equal(result.code, 'expired')
+  assert.deepEqual(await openPortableProject(root), old)
+  assert.deepEqual(await readdir(root), before)
+})
+
+for (const mode of ['expiry', 'shutdown']) {
+  test('Works | real HTTP session ' + mode + ' during staging cancels commit, leaving the previous head intact', async t => {
+    const f = await fixture(t)
+    await f.restart(true)
+    await f.call(works, command({ op: 'init' }))
+    const { infographic } = await f.call(works, command(diagram))
+    const root = join(f.workspace, 'works', infographic.id)
+    const before = await readdir(root)
+    const old = await openPortableProject(root)
+    await f.restart(true, mode === 'expiry' ? 2000 : undefined)
+    const open = fs.open
+    let stopped, staged = false
+    try {
+      fs.open = async (file, ...args) => {
+        const handle = await open(file, ...args)
+        if (String(file).startsWith(root) && file.endsWith('.pending') && args[0] === 'wx') {
+          staged = true
+          if (mode === 'expiry') await new Promise(done => setTimeout(done, Math.max(0, f.expiresAt - Date.now()) + 30))
+          else stopped = f.stop()
+        }
+        return handle
+      }
+      syncBuiltinESMExports()
+      const response = await f.raw(works, command({ ...diagram, head: infographic.head, slots: 6 })).catch(error => {
+        if (mode !== 'shutdown' || error.cause?.code !== 'UND_ERR_SOCKET') throw error
+      })
+      if (response) assert.equal(response.status, 403)
+      assert.equal(staged, true)
+      if (mode === 'expiry') await denied(f.raw(works + query), 'unauthorized', 401)
+      else await stopped
+    } finally { fs.open = open; syncBuiltinESMExports() }
+    assert.deepEqual(await readdir(root), before)
+    assert.deepEqual(await openPortableProject(root), old)
+    assert.deepEqual(f.calls, [])
+  })
+}
+
+test('Works | auth loss at publication rejects preferences, PNG export, selection and edit', async t => {
+  const workspace = await directory(t)
+  const run = desktopWorks(workspace)
+  const save = (action, active = () => true) => run('first', active, { projectId, boardId, action })
+  await save({ op: 'init' })
+  const { poster } = await save({ op: 'poster' })
+  const root = join(workspace, 'works', poster.id)
+  function live(dir, suffix) {
+    return () => !nativeFs.existsSync(dir) || !nativeFs.readdirSync(dir).some(file => file.endsWith(suffix))
+  }
+  const prefs = join(workspace, 'eyes-preferences')
+  await assert.rejects(save({ op: 'remember', previous: null, ratio: '1:1' }, live(prefs, '.tmp')))
+  assert.deepEqual(await readdir(prefs), [])
+  const select = { op: 'select', head: poster.head, slot: 'A' }
+  await assert.rejects(save(select, live(root, '.pending')), /expired/)
+  assert.equal((await openPortableProject(root)).manifestHash, poster.head)
+  const { poster: selected } = await save(select)
+  const head = selected.head
+  await assert.rejects(save({ op: 'title', head, text: '静享每一刻' }, live(root, '.pending')), /expired/)
+  assert.equal((await openPortableProject(root)).manifestHash, head)
+  const exports = join(workspace, 'exports')
+  await assert.rejects(save({ op: 'export', kind: 'poster', head }, live(exports, '.tmp')))
+  assert.deepEqual(await readdir(exports), [])
+})
+
+test('Works | replacing the already-checked parent during library access cannot redirect a write', async t => {
+  const f = await fixture(t)
+  await f.restart(true)
+  await f.call(works, command({ op: 'init' }))
+  const base = join(f.workspace, 'works')
+  const outside = join(f.root, 'outside')
+  await mkdir(outside)
+  const list = fs.readdir
+  let swapped = false
+  try {
+    fs.readdir = async (dir, ...args) => {
+      if (!swapped && dir === join(f.workspace, 'eyes-preferences')) {
+        swapped = true
+        await fs.rename(base, join(f.root, 'previous'))
+        await fs.symlink(outside, base, 'junction')
+      }
+      return list(dir, ...args)
+    }
+    syncBuiltinESMExports()
+    await denied(f.raw(works, command(diagram)), 'forbidden')
+    assert.equal(swapped, true)
+    assert.deepEqual(await list(outside), [])
+  } finally { fs.readdir = list; syncBuiltinESMExports() }
+})
+
+for (const verification of [true, false]) {
+  test('Billing | binding refused before ' + (verification ? 'calibration' : 'generation') + ' never records submission', async t => {
+    const f = await fixture(t)
+    f.bindingDenied = true
+    f.verified = !verification
+    const offer = verification ? await f.command('verify-image', {
+      reader: 'agy-understanding', writer: 'codex-image-generation', version: await f.version(),
+    }) : await f.prepare()
+    const answer = await f.confirm(offer)
+    assert.equal(answer.status, 'pre_submit_failed')
+    assert.equal(answer.reason, 'codex_auth_binding_failed')
+    const ledger = new BillingLedger(f.root, [f.workspace])
+    const state = ledger.inspect(offer.requestId)
+    assert.equal(state.status, answer.status)
+    assert.equal(state.reason, answer.reason)
+    assert.deepEqual(state.results, [])
+    const folder = join(f.root, 'eyes-billing-v1')
+    const entries = (await readdir(folder)).filter(name => name.startsWith(digest(offer.requestId))).sort()
+    assert.deepEqual(await Promise.all(entries.map(async name =>
+      JSON.parse(await readFile(join(folder, name), 'utf8')).event.kind)), ['intent', 'pre_submit_failed'])
+    await assert.rejects(fs.lstat(join(f.root, 'eyes-agents', digest(offer.requestId) + '.claim')), { code: 'ENOENT' })
+    assert.deepEqual(f.calls, verification ? [] : ['analyze'])
+  })
+}
+
+test('Billing | timeout before run.submitted closes the fence against a late startup', async t => {
+  const f = await fixture(t)
+  f.billingTimeoutMs = 40
+  await f.restart()
+  const gate = Promise.withResolvers()
+  f.startup = gate.promise
+  const attempt = Promise.withResolvers()
+  f.attempted = attempt.resolve
+  const offer = await f.prepare()
+  try { assert.equal((await f.confirm(offer)).status, 'pre_submit_failed') }
+  finally { gate.resolve() }
+  await attempt.promise
+  assert.deepEqual(f.calls, ['analyze'])
+  assert.equal(new BillingLedger(f.root, [f.workspace]).inspect(offer.requestId).status, 'pre_submit_failed')
+  await assert.rejects(fs.lstat(join(f.root, 'eyes-agents', digest(offer.requestId) + '.claim')), { code: 'ENOENT' })
+})
+
+test('Billing | the monotonic deadline also prevents a claim before the timeout callback can run', async t => {
+  const f = await fixture(t)
+  f.billingTimeoutMs = 40
+  await f.restart()
+  let attempted = false
+  f.synchronousStartup = () => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80)
+    attempted = true
+  }
+  const offer = await f.prepare()
+  assert.equal((await f.confirm(offer)).status, 'pre_submit_failed')
+  assert.equal(attempted, true)
+  assert.deepEqual(f.calls, ['analyze'])
+  await assert.rejects(fs.lstat(join(f.root, 'eyes-agents', digest(offer.requestId) + '.claim')), { code: 'ENOENT' })
+})
+
+test('Works | a second crash during recovery leaves the HTTP preview intact and permits recovery elsewhere', async t => {
+  const f = await fixture(t)
+  await f.restart(true)
+  const save = action => f.call(works, command(action))
+  await save({ op: 'init' })
+  const { infographic: work } = await save(diagram)
+  const base = join(f.workspace, 'works')
+  const source = join(base, work.id)
+  const original = await readFile(join(source, 'manifest.json'))
+  await writeFile(join(source, '.eyes-99999-' + work.head + '.pending'), original)
+  const recovery = { op: 'recover', kind: 'infographic', head: work.head }
+  const preview = works + '/' + work.id + '/preview.png' + query
+  const bytes = Buffer.from(await (await f.raw(preview)).arrayBuffer())
+  // Kill a separate writer at the last T28 rename. Its incomplete directory
+  // and linked files must survive, but must not become the effective root.
+  const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import fs from 'node:fs/promises'
+    import { syncBuiltinESMExports } from 'node:module'
+    import { desktopWorks } from './server/eyes/works.ts'
+    const rename = fs.rename
+    fs.rename = async (from, to) => {
+      if (from.endsWith('.pending') && to.endsWith('manifest.json')) process.exit(73)
+      return rename(from, to)
+    }
+    syncBuiltinESMExports()
+    await desktopWorks(process.argv[1])('first', () => true, JSON.parse(process.argv[2]))
+  `, f.workspace, JSON.stringify({ projectId, boardId, action: recovery })], { encoding: 'utf8', timeout: 20000 })
+  assert.equal(child.status, 73, child.stderr)
+  const [leftover] = (await readdir(base)).filter(name => name !== work.id)
+  const stage = join(base, leftover)
+  const interrupted = await readdir(stage)
+  assert.ok(interrupted.some(name => name.endsWith('.pending')) && !interrupted.includes('manifest.json'))
+  // Also simulate a residue at the original, pre-upgrade destination.
+  const legacy = digest('restore:' + work.id + ':' + work.head).slice(0, 24)
+  if (leftover !== legacy) await fs.cp(stage, join(base, legacy), { recursive: true })
+  await f.restart(true)
+  const pending = (await f.call(works + query)).infographic
+  assert.equal(pending.code, 'pending')
+  assert.equal(pending.canRecover, true)
+  const response = await f.raw(preview)
+  assert.equal(response.status, 200)
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes)
+  const restored = (await save(recovery)).infographic
+  assert.ok(restored.verified)
+  assert.equal(restored.head, work.head)
+  const copies = (await readdir(base)).filter(name => ![work.id, legacy, leftover].includes(name))
+  assert.equal(copies.length, 2)
+  const receipt = copies.find(name => /^\.published-[a-f0-9]{24}$/.test(name))
+  assert.ok(receipt)
+  assert.equal((await readFile(join(base, receipt), 'utf8')).slice(0, 24), receipt.slice('.published-'.length))
+  const project = await openPortableProject(join(base, copies.find(name => name !== receipt)))
+  assert.deepEqual(project.issues, [])
+  assert.equal(project.manifestHash, work.head)
+  assert.deepEqual(await readdir(stage), interrupted)
+  assert.deepEqual(await readdir(join(base, legacy)), interrupted)
+  assert.deepEqual(await readFile(join(source, 'manifest.json')), original)
+  await f.restart(true)
+  assert.equal((await save({ ...diagram, slots: 6, head: work.head })).infographic.versions, 2)
+  assert.deepEqual(f.calls, [])
+})
+
+test('Works | recovery rejects a divergent history, changed assets or moved locked nodes', async t => {
+  const f = await fixture(t)
+  await f.restart(true)
+  const save = action => f.call(works, command(action))
+  await save({ op: 'init' })
+  const { poster } = await save({ op: 'poster' })
+  const base = join(f.workspace, 'works')
+  const original = join(base, poster.id)
+  const copy = join(base, digest('restore:' + poster.id + ':' + poster.head).slice(0, 24))
+  await fs.cp(original, copy, { recursive: true })
+  await writeFile(join(original, '.eyes-99999-' + poster.head + '.pending'), 'interrupted')
+  // An incomplete, unedited copy without a publication receipt proves no handoff.
+  const asset = join(copy, (await openPortableProject(copy)).manifest.assets[0].path)
+  await fs.rename(asset, join(f.root, 'unfinished.bin'))
+  assert.equal((await f.call(works + query)).poster.code, 'pending')
+  await fs.rename(join(f.root, 'unfinished.bin'), asset)
+  // Exercise the prefix checks even when the copy has a later valid version.
+  await (await openPoster(copy)).select('A')
+  const advanced = await openPortableProject(copy)
+  assert.equal(advanced.manifest.versions.length, poster.versions + 1)
+  for (const change of [
+    next => { next.history[0].runId = randomUUID() },
+    next => { next.assets[0].originalName = '其他.png' },
+    next => { next.board.nodes[0].x++ },
+  ]) {
+    const next = structuredClone(advanced.manifest)
+    change(next)
+    await writeFile(join(copy, 'manifest.json'), JSON.stringify(next))
+    assert.deepEqual((await openPortableProject(copy)).issues, [])
+    const retained = (await f.call(works + query)).poster
+    assert.equal(retained.head, poster.head)
+    assert.ok(retained.readOnly && retained.canRecover)
+  }
+  const recovered = await save({ op: 'recover', kind: 'poster', head: poster.head })
+  assert.ok(recovered.poster.verified)
+  assert.equal(recovered.poster.head, poster.head)
+  assert.deepEqual(f.calls, [])
+})
+
+for (const name of ['exports', 'eyes-templates', 'eyes-preferences']) {
+  for (const phase of ['stage', 'link']) {
+    test('Works | parent swap before ' + phase + ' cannot redirect ' + name, async t => {
+      const f = await fixture(t)
+      await f.restart(true)
+      const save = action => f.call(works, command(action))
+      let action = { op: 'init' }
+      if (name !== 'eyes-templates') await save(action)
+      if (name === 'exports') {
+        const { infographic } = await save(diagram)
+        action = { op: 'export', kind: 'infographic', head: infographic.head }
+      } else if (name === 'eyes-preferences') action = { op: 'remember', ratio: '2:1', previous: null }
+      const dir = join(f.workspace, name)
+      const moved = join(f.root, 'moved')
+      const stat = fs.lstat
+      const open = fs.open
+      let swapped = false, redirected = false
+      try {
+        fs.lstat = async (file, ...args) => {
+          const candidate = String(file)
+          if (!swapped && candidate.startsWith(dir) &&
+            (phase === 'stage' ? /\.(?:json|svg)$/.test(candidate) : candidate.endsWith('.tmp'))) {
+            swapped = true
+            await fs.rename(dir, moved)
+            await fs.symlink(moved, dir, 'junction')
+          }
+          return stat(file, ...args)
+        }
+        fs.open = async (file, ...args) => {
+          if (swapped && String(file).startsWith(dir) && args[0] === 'wx') redirected = true
+          return open(file, ...args)
+        }
+        syncBuiltinESMExports()
+        const res = await f.raw(works, command(action))
+        assert.equal(swapped, true)
+        assert.equal(redirected, false)
+        assert.equal(res.status, 403)
+        assert.ok((await readdir(moved)).every(file => file.endsWith('.tmp')))
+      } finally { fs.lstat = stat; fs.open = open; syncBuiltinESMExports() }
+      assert.deepEqual(f.calls, [])
+    })
+  }
+}
+
+for (const code of ['newer_schema', 'relocate_asset']) {
+  test('Works | published recovery remains authoritative after edit, ' + code + ' and restart', async t => {
+    const f = await fixture(t)
+    await f.restart(true)
+    const save = action => f.call(works, command(action))
+    await save({ op: 'init' })
+    const { poster } = await save({ op: 'poster' })
+    const base = join(f.workspace, 'works')
+    const source = join(base, poster.id)
+    const original = await readFile(join(source, 'manifest.json'))
+    const preview = works + '/' + poster.id + '/preview.png' + query
+    const oldImage = Buffer.from(await (await f.raw(preview)).arrayBuffer())
+    await writeFile(join(source, '.eyes-99999-' + poster.head + '.pending'), original)
+    const recover = { op: 'recover', kind: 'poster', head: poster.head }
+    const restored = (await save(recover)).poster
+    const selected = (await save({ op: 'select', slot: 'A', head: restored.head })).poster
+    const edited = (await save({ op: 'title', text: '静享每一刻', head: selected.head })).poster
+    const latest = Buffer.from(await (await f.raw(preview)).arrayBuffer())
+    assert.notDeepEqual(latest, oldImage)
+    const copy = join(base, digest('restore:' + poster.id + ':' + poster.head).slice(0, 24))
+    const file = join(copy, 'manifest.json')
+    const { manifest, manifestHash } = await openPortableProject(copy)
+    assert.equal(manifestHash, edited.head)
+    assert.deepEqual(latest, await readFile(join(copy, manifest.versions.at(-1).preview.path)))
+    if (code === 'newer_schema') {
+      // A future editor is only obliged to retain the T28 preview envelope.
+      const { projectId, currentVersionId, versions } = manifest
+      await writeFile(file, JSON.stringify({ schemaVersion: 7, projectId, currentVersionId,
+        versions: versions.map(({ versionId, preview }) => ({ versionId, preview })), futureFields: ['opaque'] }))
+    } else {
+      await fs.rename(join(copy, manifest.assets[0].path), join(f.root, 'displaced.bin'))
+    }
+    const before = await readFile(file)
+    const names = await readdir(base)
+    await f.restart(true)
+    const status = (await f.call(works + query)).poster
+    assert.equal(status.code, code)
+    assert.equal(status.id, poster.id)
+    assert.ok(status.readOnly && status.hasPreview && !status.canRecover)
+    if (code === 'newer_schema') {
+      assert.equal(status.schemaVersion, 7)
+      assert.ok(!JSON.stringify(status).includes('opaque'))
+    } else {
+      assert.equal(status.head, edited.head)
+      assert.equal(status.text, edited.text)
+    }
+    const res = await f.raw(preview)
+    assert.equal(res.status, 200)
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), latest)
+    for (const action of [recover, { ...recover, head: edited.head },
+      { op: 'title', head: edited.head, text: '自在听见世界' },
+      { op: 'export', kind: 'poster', head: edited.head }]) {
+      await denied(f.raw(works, command(action)),
+        code === 'relocate_asset' && action === recover ? 'stale_version' : 'forbidden')
+    }
+    assert.deepEqual(await readFile(file), before)
+    assert.deepEqual(await readFile(join(source, 'manifest.json')), original)
+    assert.deepEqual(await readdir(base), names)
+    assert.deepEqual(f.calls, [])
+  })
+}
+
+test('Works | only a published directory may use a minimal future header, legacy upgrades need intact ancestry', async t => {
+  const f = await fixture(t)
+  await f.restart(true)
+  const save = action => f.call(works, command(action))
+  await save({ op: 'init' })
+  const { infographic: work } = await save(diagram)
+  const base = join(f.workspace, 'works')
+  const source = join(base, work.id)
+  await writeFile(join(source, '.eyes-99999-' + work.head + '.pending'), 'interrupted')
+  await save({ op: 'recover', kind: 'infographic', head: work.head })
+  await save({ ...diagram, slots: 6, head: work.head })
+  const copy = join(base, digest('restore:' + work.id + ':' + work.head).slice(0, 24))
+  const { manifest } = await openPortableProject(copy)
+  const { projectId, currentVersionId, versions } = manifest
+  const file = join(copy, 'manifest.json')
+  const header = { schemaVersion: 9, projectId, currentVersionId,
+    versions: versions.map(({ versionId, preview }) => ({ versionId, preview })) }
+  await writeFile(file, JSON.stringify({ ...header, projectId: randomUUID() }))
+  const state = async () => (await f.call(works + query)).infographic
+  assert.equal((await state()).code, 'pending')
+  // A different directory at the same path cannot use the real receipt.
+  await fs.rename(copy, join(f.root, 'detached'))
+  await fs.cp(join(f.root, 'detached'), copy, { recursive: true })
+  await writeFile(file, JSON.stringify(header))
+  await f.restart(true)
+  assert.equal((await state()).code, 'pending')
+  // Releases before receipts have only the protected prefix as evidence.
+  const upgraded = { ...manifest, schemaVersion: 9, futureFields: ['opaque'] }
+  const divergent = structuredClone(upgraded)
+  divergent.history[0].runId = randomUUID()
+  await writeFile(file, JSON.stringify(divergent))
+  assert.equal((await state()).code, 'pending')
+  await writeFile(file, JSON.stringify(upgraded))
+  await f.restart(true)
+  assert.equal((await state()).code, 'newer_schema')
+  const response = await f.raw(works + '/' + work.id + '/preview.png' + query)
+  assert.equal(response.status, 200)
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), await readFile(join(copy, versions.at(-1).preview.path)))
+  assert.deepEqual(f.calls, [])
+})
+
+const directPlan = async (f, text = '画一只赛博朋克猫') =>
+  ({ mode: 'compose', selection: [], text, version: await f.version() })
+const chat = async (f, text, fields = {}) => f.command('chat', { text, selected: [], version: await f.version(), ...fields })
+
+test('Direct | blank sheet, no reader, first approval verifies once, manual placement and pinned reopen', async t => {
+  const f = await fixture(t)
+  await f.edit({ kind: 'undo' })
+  f.persist = true
+  await f.restart()
+  const empty = await f.snapshot()
+  assert.deepEqual(empty.blocks, [])
+  const fields = await directPlan(f)
+  assert.equal((await chat(f, fields.text)).kind, 'image')
+  const offer = await f.command('preview', fields)
+  assert.equal(offer.step, 'generate')
+  assert.equal(offer.firstVerification, true)
+  assert.equal(offer.purpose, 'verify')
+  assert.equal(offer.writer, f.recipient)
+  assert.equal(offer.model, model)
+  assert.equal(offer.count, 1)
+  assert.equal(offer.cost, 'unknown')
+  assert.deepEqual(offer.inputs, [])
+  assert.equal(offer.prompt, fields.text)
+  assert.equal(f.raster(), undefined)
+  assert.deepEqual(f.calls, [])
+  const confirm = () => f.raw(generation, { operation: 'confirm', approval: offer.approval })
+  const double = await Promise.all([confirm(), confirm()])
+  assert.deepEqual(double.map(r => r.status).sort(), [200, 403])
+  assert.equal((await double.find(r => r.ok).json()).status, 'unreviewed')
+  assert.equal(f.raster(), 'verified')
+  assert.deepEqual(f.calls, ['verify'])
+  assert.equal(f.submitted.prompt, fields.text)
+  assert.deepEqual(f.submitted.images, [])
+  assert.equal(f.submitted.requestId, offer.requestId)
+  assert.equal(f.submitted.intentVersion, offer.intent)
+  assert.equal(f.submitted.executionVersion, offer.execution)
+  assert.equal(new BillingLedger(f.root, [f.workspace]).inspect(offer.requestId).status, 'completed')
+  await denied(confirm(), 'approval_required')
+  const { candidates: [candidate], adoptable } = await f.command('status')
+  assert.deepEqual(adoptable, [candidate.id])
+  assert.equal(candidate.reader, null)
+  assert.equal(candidate.stale, false)
+  assert.equal(candidate.adopted, false)
+  assert.equal(candidate.hash, digest(output))
+  assert.equal(candidate.intent, offer.intent)
+  assert.equal(candidate.execution, offer.execution)
+  const proposal = await chat(f, '把刚才那张放到画布左边')
+  assert.equal(proposal.kind, 'adopt')
+  assert.equal(proposal.id, candidate.id)
+  assert.match(proposal.label, /采纳并放到画布左边/)
+  assert.ok(proposal.position.x < 480 - 112)
+  assert.deepEqual(await f.snapshot(), empty)
+  const agent = f.issue(offer.requestId, 'cli')
+  const adoption = { operation: 'adopt', id: candidate.id, version: fields.version, position: proposal.position }
+  await denied(f.raw(generation, adoption, agent.token), 'forbidden')
+  await denied(f.raw(generation, { ...adoption, version: 'old' }), 'stale_version')
+  const adopted = await f.call(generation, adoption)
+  assert.equal(adopted.blocks.length, 1)
+  assert.equal(adopted.blocks[0].type, 'image')
+  assert.deepEqual(adopted.blocks[0].position, proposal.position)
+  assert.equal(adopted.board.selectedCandidateId, candidate.id)
+  assert.equal(adopted.board.selectedCandidateSha256, candidate.hash)
+  await f.restart()
+  assert.deepEqual(await f.snapshot(), adopted)
+  assert.deepEqual(f.calls, ['verify'])
+  const move = await chat(f, '把刚生成的往右移一点')
+  assert.equal(move.action.kind, 'move')
+  const [row] = move.action.positions
+  assert.equal(row.id, adopted.blocks[0].blockId)
+  assert.equal(row.position.x, proposal.position.x + 32)
+  await f.edit(move.action)
+  const second = await f.command('preview', await directPlan(f, 'A square poster'))
+  assert.equal(second.firstVerification, false)
+  assert.equal(second.purpose, 'create')
+  await f.confirm(second)
+  assert.deepEqual(f.calls, ['verify', 'create'])
+  assert.equal((await f.snapshot()).blocks.length, 1)
+  for (const name of await readdir(f.boardRoot)) {
+    if (name.endsWith('.json')) assert.ok(!(await readFile(join(f.boardRoot, name), 'utf8')).includes(fields.text))
+  }
+})
+
+test('Direct | missing or unsupported writer, invalid verify, replaced prompt, decline and stale version never submit', async t => {
+  const f = await fixture(t)
+  const plan = await directPlan(f)
+  const raw = fields => f.raw(generation, { operation: 'preview', ...plan, ...fields })
+  const spent = ({ approval }) => denied(f.raw(generation, { operation: 'confirm', approval }), 'approval_required')
+  f.missing = true
+  const error = await denied(raw(), 'unsupported')
+  assert.match(error.error, /Codex/)
+  assert.ok(!JSON.stringify(error).includes(apiKey))
+  f.missing = false
+  await denied(raw({ text: '  ' }), 'invalid_input')
+  await denied(raw({ mode: 'verify', reader: 'codex-vision' }), 'invalid_input')
+  await denied(raw({ firstDrawing: true }), 'invalid_input')
+  const first = await f.command('preview', plan)
+  const second = await f.command('preview', { ...plan, text: '修改后的提示词' })
+  await spent(first)
+  assert.equal((await f.command('decline', { approval: second.approval })).status, 'declined')
+  await spent(second)
+  const stale = await f.command('preview', plan)
+  await f.edit(note)
+  await denied(f.raw(generation, { operation: 'confirm', approval: stale.approval }), 'stale_version')
+  f.writer.tool.cache.update({ raster: 'unsupported' }, JSON.stringify(['execution', f.writer.id, model]))
+  await denied(raw({ version: await f.version() }), 'unsupported')
+  assert.deepEqual(f.calls, [])
+})
+
+for (const reason of ['decline', 'edit', 'expire', 'session', 'close']) {
+  test('Direct | ' + reason + ' during adapter startup closes the actual submission gate', async t => {
+    const f = await fixture(t)
+    if (reason === 'expire') f.approvalMs = 350
+    if (reason === 'session') await f.restart(false, 1000)
+    const gate = Promise.withResolvers()
+    const entered = Promise.withResolvers()
+    f.startup = { then(resolve) { entered.resolve(); gate.promise.then(resolve) } }
+    const offer = await f.command('preview', await directPlan(f))
+    const running = f.confirm(offer)
+    let stopped
+    try {
+      await entered.promise
+      if (reason === 'decline') await f.command('decline', { approval: offer.approval })
+      if (reason === 'edit') await f.edit(note)
+      if (reason === 'expire') await new Promise(resolve => setTimeout(resolve, 400))
+      if (reason === 'session') await new Promise(resolve => setTimeout(resolve, 1050))
+      if (reason === 'close') {
+        const closed = Promise.withResolvers()
+        f.closed = closed.resolve
+        stopped = f.stop()
+        await closed.promise
+      }
+    } finally { gate.resolve() }
+    assert.equal((await running).status, 'pre_submit_failed')
+    await stopped
+    if (reason === 'session' || reason === 'close') await f.restart()
+    assert.deepEqual(f.calls, [])
+    assert.deepEqual((await f.command('status')).candidates, [])
+  })
+}
+
+test('Chat | discussion, workbench, clarification, selected text, local edits and locks never call adapters', async t => {
+  const f = await fixture(t)
+  await f.edit(note)
+  const current = await f.edit({ ...note, text: '第二段' })
+  const ids = current.blocks.map(b => b.blockId)
+  const change = '把标题改成 海边的早晨'
+  const choice = await chat(f, change)
+  assert.equal(choice.kind, 'choose')
+  assert.deepEqual(choice.choices.map(c => c.id), ids.slice(1))
+  assert.equal((await chat(f, '把刚才那段文字改成新标题')).action.id, ids[2])
+  assert.equal((await chat(f, change, { selected: [ids[1]] })).action.id, ids[1])
+  const title = await chat(f, change, { target: ids[1] })
+  assert.deepEqual(title.action, { kind: 'changeText', id: ids[1], text: '海边的早晨' })
+  for (const text of ['这个构图怎么样', '还能怎么改', '现在有哪些锁/候选', '能不能画一只猫？']) {
+    assert.equal((await chat(f, text)).kind, 'answer')
+  }
+  for (const [text, action] of Object.entries({ 打开模板与偏好: 'templates', '导出当前画布 PNG': 'export',
+    新建画布: 'newSheet', 新建项目: 'newProject', 检查素材: 'inspect' })) assert.equal((await chat(f, text)).action, action)
+  assert.deepEqual(await f.snapshot(), current)
+  const next = await f.edit(title.action)
+  assert.equal(next.blocks[1].data.body, '海边的早晨')
+  assert.deepEqual(next.blocks.map(b => b.blockId), ids)
+  assert.equal((await chat(f, '往右移一点')).action.positions[0].id, ids[1])
+  const move = await chat(f, '把选中的放到画布中间', { selected: [ids[0]] })
+  assert.equal(move.action.positions[0].id, ids[0])
+  await f.edit({ kind: 'contentLock', locked: true })
+  assert.match((await chat(f, change)).message, /锁定/)
+  await denied(f.raw(canvas, { action: move.action, version: await f.version() }), 'locked')
+  assert.deepEqual(f.calls, [])
+})
+
+test('Direct | pending evidence requires valid PNG, no admission or replay on an invalid artifact', async t => {
+  const f = await fixture(t)
+  f.verified = false
+  f.output = await sharp(output).jpeg().toBuffer()
+  const offer = await f.command('preview', await directPlan(f))
+  assert.equal(offer.firstVerification, true)
+  assert.equal((await f.confirm(offer)).status, 'pending_verification')
+  assert.equal(f.raster(), 'pending_verification')
+  assert.deepEqual((await f.command('status')).adoptable, [])
+  assert.deepEqual((await f.command('status')).candidates, [])
+  await denied(f.raw(generation, { operation: 'confirm', approval: offer.approval }), 'approval_required')
+  assert.deepEqual(f.calls, ['verify'])
+})
+
+test('Direct | default adoption on a blank sheet creates one finite node and no synthetic sources', async t => {
+  const f = await fixture(t)
+  await f.edit({ kind: 'undo' })
+  const offer = await f.command('preview', await directPlan(f))
+  await f.confirm(offer)
+  const { adoptable: [id] } = await f.command('status')
+  const next = await f.command('adopt', { id, version: await f.version() })
+  assert.equal(next.blocks.length, 1)
+  assert.ok(Number.isFinite(next.blocks[0].position.x) && Number.isFinite(next.blocks[0].position.y))
+  assert.equal(next.board.selectedCandidateId, id)
+  await f.restart()
+  assert.deepEqual(await f.snapshot(), next)
+  assert.deepEqual(f.calls, ['create'])
+})
+
+test('Chat | one through four references retain read, proposal, create and review consent boundaries', async t => {
+  const f = await fixture(t)
+  for (let i = 1; i < 4; i++) await f.edit({ kind: 'duplicate', ids: [f.id] })
+  for (let count = 1; count <= 4; count++) {
+    const selection = (await f.snapshot()).blocks.slice(0, count).map(({ blockId }) => ({ id: blockId }))
+    assert.equal(selection.length, count)
+    assert.equal((await chat(f, '生成耳机海报', { selected: selection.map(item => item.id) })).kind, 'image')
+    const offer = await f.call(generation, await f.plan({ selection }))
+    assert.equal(offer.step, 'read')
+    assert.equal(offer.inputs.length, count)
+    const second = await f.confirm(offer)
+    assert.equal(second.step, 'generate')
+    assert.ok(second.review)
+    assert.deepEqual(f.calls.slice(-1), ['analyze'])
+    assert.equal((await f.confirm(second)).status, 'reviewed')
+    assert.deepEqual(f.calls.slice(-3), ['analyze', 'create', 'review'])
+  }
+  assert.equal(f.calls.length, 12)
+})
+
+test('Direct | a second project instance appending a revision revokes the preview before submission', async t => {
+  const f = await fixture(t)
+  const fields = await directPlan(f)
+  const offer = await f.command('preview', fields)
+  const other = await openProject(f.workspace)
+  await other.apply(fields.version, note, () => true)
+  await denied(f.raw(generation, { operation: 'confirm', approval: offer.approval }), 'stale_version')
+  assert.deepEqual(f.calls, [])
+})
+
+for (const mode of ['direct', 'reference', 'timeout', 'after-timeout']) {
+  test('Withdrawal | ' + mode + ' after submission is acknowledged and late output stays retained', { timeout: 15000 }, async t => {
+    const f = await fixture(t)
+    if (mode.endsWith('timeout')) f.billingTimeoutMs = 400
+    const offer = mode === 'reference' ? await f.prepare() : await f.command('preview', await directPlan(f))
+    const gate = Promise.withResolvers()
+    const entered = Promise.withResolvers()
+    const ledger = new BillingLedger(f.root, [f.workspace])
+    f.wait = gate.promise
+    f.enter = entered.resolve
+    const running = f.confirm(offer)
+    try {
+      await entered.promise
+      const decline = () => f.command('decline', { approval: offer.approval })
+      if (mode === 'after-timeout') assert.equal((await running).status, 'pending_verification')
+      const response = await decline()
+      assert.deepEqual(response, { status: 'submitted', requestId: offer.requestId })
+      assert.deepEqual(await decline(), response)
+      assert.equal(ledger.inspect(offer.requestId).status, 'canceled')
+      if (mode === 'timeout') assert.equal((await running).status, 'pending_verification')
+    } finally { gate.resolve() }
+    assert.match((await running).status, /^(submitted|pending_verification)$/)
+    let status
+    for (let i = 0; i < 150; i++) {
+      status = await f.command('status')
+      if (status.candidates.length) break
+      await new Promise(resolve => setTimeout(resolve, 15))
+    }
+    assert.equal(status.candidates.length, 1)
+    assert.deepEqual(status.adoptable, [])
+    const [result] = await f.command('results')
+    assert.equal(result.status, 'retained')
+    assert.equal(result.slot, status.candidates[0].id)
+    assert.equal(ledger.inspect(offer.requestId).results[0].sha256, digest(output))
+    await denied(f.raw(generation, { operation: 'adopt', id: result.slot, version: await f.version() }), 'stale_version')
+    await denied(f.raw(generation, { operation: 'confirm', approval: offer.approval }), 'approval_required')
+    await f.restart(true)
+    assert.deepEqual((await f.command('status')).adoptable, [])
+    assert.deepEqual(f.calls, mode === 'reference' ? ['analyze', 'create'] : ['create'])
+  })
+}
+
+function decoratedPng(type, data, contentType = 'json', nested = false) {
+  const u32 = n => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b }
+  const box = (name, bytes) => Buffer.concat([u32(8 + bytes.length), Buffer.from(name), bytes])
+  if (type === 'caBX') {
+    const description = box('jumd', Buffer.concat([Buffer.from('6332706100110010800000aa00389b71', 'hex'), Buffer.from('\x03c2pa\0')]))
+    const content = box(contentType, data)
+    const child = nested ? box('jumb', Buffer.concat([description, content])) : content
+    data = box('jumb', Buffer.concat([description, child]))
+  }
+  const chunk = Buffer.concat([Buffer.from(type), data])
+  return Buffer.concat([output.subarray(0, 33), u32(data.length), chunk, u32(crc32(chunk)), output.subarray(33)])
+}
+
+test('Privacy | private PNG chunks never verify the writer, publish a candidate or enter the gallery', async t => {
+  const f = await fixture(t)
+  f.persist = true
+  const privateData = Buffer.from('/Users/example/private')
+  const chunks = [
+    ['tEXt', Buffer.from('Comment\0ordinary')],
+    ['zTXt', Buffer.concat([Buffer.from('Comment\0\0'), deflateSync(privateData)])],
+    ['iTXt', Buffer.concat([Buffer.from('Comment\0\0\0\0\0'), privateData])],
+    ['eXIf', Buffer.from('49492a0008000000000000000000', 'hex')],
+    ['caBX', privateData],
+  ]
+  for (const [type, data] of chunks) {
+    f.output = decoratedPng(type, data)
+    assert.deepEqual(await sharp(f.output).raw().toBuffer(), await sharp(output).raw().toBuffer())
+    const offer = await f.command('preview', await directPlan(f))
+    assert.equal((await f.confirm(offer)).status, 'pending_verification', type)
+    assert.notEqual(f.raster(), 'verified')
+    assert.deepEqual((await f.command('status')).candidates, [])
+    assert.deepEqual(await f.command('results'), [])
+    assert.ok(!(await readdir(f.boardRoot)).some(n => n.startsWith('candidate-')))
+  }
+  assert.deepEqual(f.calls, chunks.map(() => 'verify'))
+})
+
+test('Privacy | C2PA envelope survives generation, gallery and adoption byte for byte', async t => {
+  const f = await fixture(t)
+  f.persist = true
+  f.output = decoratedPng('caBX', Buffer.from('{}'))
+  assert.equal((await f.confirm(await f.command('preview', await directPlan(f)))).status, 'unreviewed')
+  assert.equal(f.raster(), 'verified')
+  const { adoptable: [id] } = await f.command('status')
+  const project = await openProject(f.workspace)
+  assert.deepEqual(await gallery(f.workspace, project).image(id), f.output)
+  const adopted = await f.command('adopt', { version: await f.version(), id })
+  assert.equal(adopted.board.selectedCandidateSha256, digest(f.output))
+  assert.deepEqual(await (await openProject(f.workspace)).readAsset(adopted.blocks.at(-1).data.assetId, false), f.output)
+  assert.deepEqual(f.calls, ['verify'])
+})
+
+test('Privacy | direct preview and decline never publish confirmed intent, execution or binding', async t => {
+  const f = await fixture(t)
+  const folder = join(f.root, 'eyes-agents')
+  const records = async () => (await readdir(folder)).filter(n => /^(intent|execution|binding)-/.test(n))
+  const fields = await directPlan(f, '用户尚未确认的私有原文')
+  const offer = await f.command('preview', fields)
+  assert.deepEqual(await records(), [])
+  await f.command('decline', { approval: offer.approval })
+  assert.deepEqual(await records(), [])
+  const next = await f.command('preview', { ...fields, text: '用户已确认的海报' })
+  await f.confirm(next)
+  const intent = JSON.parse(await readFile(join(folder, 'intent-' + next.intent + '.json')))
+  assert.equal(intent.confirmed, true)
+  assert.equal(intent.task, next.prompt)
+  assert.equal((await records()).length, 3)
+  assert.deepEqual(f.calls, ['create'])
+})
+
+test('Routing | locked sheets reject direct preview before discovery and billing', async t => {
+  const f = await fixture(t)
+  await f.edit({ kind: 'contentLock', locked: true })
+  const refusal = await denied(f.raw(generation, { operation: 'preview', ...await directPlan(f) }), 'locked')
+  assert.match(refusal.error, /解锁/)
+  assert.equal(f.writer, undefined)
+  assert.deepEqual(f.calls, [])
+})
+
+test('Routing | evaluation, negation and absent adoption never propose drawing or an unrelated move', async t => {
+  const f = await fixture(t)
+  for (const text of ['请评价一下这张图', '帮我看看', '分析一下', '帮我分析这张图', '先别生图', '不要画', '暂时不生成图片', '请先别画一只猫']) {
+    assert.equal((await chat(f, text)).kind, 'answer', text)
+  }
+  await f.confirm(await f.command('preview', await directPlan(f)))
+  for (const text of ['刚采纳', '刚刚采纳的图', '把刚采纳的放在左边', '把刚刚采纳的那张往右移一点', '把刚才采纳的移到中间']) {
+    const reply = await chat(f, text, { selected: [f.id] })
+    assert.equal(reply.kind, 'answer', text)
+    assert.match(reply.message, /采纳/)
+  }
+  assert.deepEqual(f.calls, ['create'])
+})
+
+test('Privacy | gallery rejects a private PNG at publish, interrupted recovery and adoption', async t => {
+  const f = await fixture(t)
+  await f.confirm(await f.command('preview', await directPlan(f)))
+  const [candidate] = (await f.command('status')).candidates
+  const original = JSON.parse(await readFile(join(f.boardRoot, 'candidate-' + candidate.id + '.json')))
+  const bytes = decoratedPng('tEXt', Buffer.from('Comment\0/Users/example/private'))
+  const hash = digest(bytes)
+  const entry = { ...original, id: randomUUID(), hash, reviewInput: hash }
+  const store = gallery(f.workspace, await openProject(f.workspace))
+  await assert.rejects(store.register(entry, bytes), { code: 'private_metadata' })
+  const prefix = join(f.boardRoot, 'candidate-' + entry.id)
+  await writeFile(prefix + '.png', bytes)
+  await writeFile(prefix + '.pending', JSON.stringify({ entry, sha256: digest(JSON.stringify(entry)) }))
+  assert.deepEqual((await store.list()).map(c => c.id), [candidate.id])
+  await assert.rejects(readFile(prefix + '.json'), { code: 'ENOENT' })
+  await writeFile(prefix + '.json', JSON.stringify(entry))
+  await assert.rejects(store.image(entry.id), { code: 'private_metadata' })
+  await assert.rejects(store.adopt(entry.id, await f.version(), () => true, hash), { code: 'private_metadata' })
+  assert.equal((await f.snapshot()).board.selectedCandidateId, undefined)
+})
+
+for (const [field, value] of [['prompt', '秘密需求'], ['access_token', 'tok123']]) {
+  test('Review | C2PA JSON with only ' + field + ' cannot verify or publish a candidate', async t => {
+    const f = await fixture(t)
+    f.persist = true
+    f.output = decoratedPng('caBX', Buffer.from(JSON.stringify({ [field]: value })))
+    const offer = await f.command('preview', await directPlan(f))
+    assert.equal(offer.firstVerification, true)
+    assert.equal((await f.confirm(offer)).status, 'pending_verification')
+    assert.notEqual(f.raster(), 'verified')
+    assert.deepEqual((await f.command('status')).candidates, [])
+    assert.deepEqual(await f.command('results'), [])
+    assert.deepEqual(f.calls, ['verify'])
+  })
+}
+
+test('Review | a negated drawing request stays local', async t => {
+  const f = await fixture(t)
+  const reply = await chat(f, '我不需要生图')
+  assert.equal(reply.kind, 'answer')
+  assert.match(reply.message, /不会/)
+  assert.deepEqual(f.calls, [])
+})
+
+test('Review | a negated move never proposes adoption of the latest eligible drawing', async t => {
+  const f = await fixture(t)
+  await f.confirm(await f.command('preview', await directPlan(f)))
+  const before = await f.snapshot()
+  assert.equal((await chat(f, '把刚生成的放到左边')).kind, 'adopt')
+  const reply = await chat(f, '别把刚生成的放到左边')
+  assert.equal(reply.kind, 'answer')
+  assert.match(reply.message, /不会/)
+  assert.deepEqual(await f.snapshot(), before)
+  assert.deepEqual(f.calls, ['create'])
+})
+
+test('Review | replacement copy is literal even when it includes an opinion, negation or target', async t => {
+  const f = await fixture(t)
+  const board = await f.edit(note)
+  const id = board.blocks.at(-1).blockId
+  for (const text of ['用户评价', '我不需要生图', '别把刚生成的放到左边', '选中的图片怎么样？']) {
+    const reply = await chat(f, '把标题改成' + text)
+    assert.equal(reply.kind, 'edit', text)
+    assert.deepEqual(reply.action, { kind: 'changeText', id, text })
+  }
+  assert.equal((await chat(f, '别把标题改成用户评价')).kind, 'answer')
+  assert.deepEqual(await f.snapshot(), board)
+  assert.deepEqual(f.calls, [])
+})
+
+test('Review | C2PA child text and nested JSON apply secret, field and path checks while allowing public provenance', async () => {
+  const verify = (text, type = 'json') => verifyCandidatePng(decoratedPng('caBX', Buffer.from(text), type, true))
+  for (const key of ['prompt', 'access_token', 'api_key', 'authorization', 'password', 'cookie']) {
+    await assert.rejects(verify(key + ': hidden', 'xml '), { code: 'private_data' })
+    await assert.rejects(verify(JSON.stringify({ entries: [{ [key]: 'hidden' }] })), { code: 'private_data' })
+  }
+  for (const text of ['{"pro\\u006dpt":"hidden"}', '{"source":"\\/home\\/alice\\/draft.png"}',
+    '{"source":"C:\\\\Users\\\\Alice\\\\draft.png"}', '{"note":"Bearer abcdefgh"}']) {
+    await assert.rejects(verify(text), { code: 'private_data' })
+  }
+  await verify(JSON.stringify({ actions: [{ action: 'c2pa.created', source: 'https://example.org/creator',
+    url: 'self#jumbf=/c2pa/assertions/c2pa.actions' }] }))
+})
+
+for (const [label, xml] of [
+  ['plain element', '<access_token>tok123</access_token>'],
+  ['qualified element', '<ns:prompt>秘密需求</ns:prompt>'],
+  ['qualified attribute', '<item ns:api_key="hidden"/>'],
+]) {
+  test('XML | nested C2PA ' + label + ' cannot verify the writer or create a candidate', async t => {
+    const f = await fixture(t)
+    f.persist = true
+    f.output = decoratedPng('caBX', Buffer.from('<root xmlns:ns="urn:example"><entry>' + xml + '</entry></root>'), 'xml ', true)
+    const offer = await f.command('preview', await directPlan(f))
+    assert.equal(offer.firstVerification, true)
+    assert.equal((await f.confirm(offer)).status, 'pending_verification')
+    assert.notEqual(f.raster(), 'verified')
+    const status = await f.command('status')
+    assert.deepEqual(status.candidates, [])
+    assert.deepEqual(status.adoptable, [])
+    assert.deepEqual(await f.command('results'), [])
+    assert.deepEqual(f.calls, ['verify'])
+  })
+}
+
+test('XML | DTD, entities, decoded private text, attributes and CDATA are refused', async () => {
+  for (const xml of [
+    '<!DOCTYPE root><root/>', '<!ENTITY test "hidden"><root/>',
+    '<!DOCTYPE root [<!ENTITY ref SYSTEM "https://example.org/ext">]><root>&ref;</root>',
+    '<root><item>&#x2f;home&#47;alice/draft.png</item></root>',
+    '<root><item name="Be&#97;rer abcdefgh"/></root>',
+    '<root><![CDATA[/private/secret]]></root>',
+    '<root>Bear<![CDATA[er abcdefgh]]></root>',
+    '<root><item ns:session_id="abc" xmlns:ns="urn:test"/></root>',
+  ]) {
+    await assert.rejects(verifyCandidatePng(decoratedPng('caBX', Buffer.from(xml), 'xml ', true)), { code: 'private_data' })
+  }
+})
+
+test('XML | public HTTP paths survive unchanged through verification, gallery and adoption', async t => {
+  const f = await fixture(t)
+  f.persist = true
+  const source = 'https://example.org/home/creator'
+  const creator = "https://example.org/O'Neil?role=creator"
+  const xml = '<x:meta xmlns:x="http://ns.adobe.com/xap/1.0/" x:source="' + source + '" x:creator="' + creator + '"><x:url>https://example.org/Users/creator</x:url></x:meta>'
+  f.output = decoratedPng('caBX', Buffer.from(xml), 'xml ', true)
+  const offer = await f.command('preview', await directPlan(f))
+  assert.equal((await f.confirm(offer)).status, 'unreviewed')
+  assert.equal(f.raster(), 'verified')
+  const { adoptable: [id] } = await f.command('status')
+  assert.deepEqual(await gallery(f.workspace, await openProject(f.workspace)).image(id), f.output)
+  const adopted = await f.command('adopt', { id, version: await f.version() })
+  assert.deepEqual(await (await openProject(f.workspace)).readAsset(adopted.blocks.at(-1).data.assetId, false), f.output)
+  assert.deepEqual(f.calls, ['verify'])
+  await verifyCandidatePng(decoratedPng('caBX', Buffer.from(JSON.stringify({ source, creator })), 'json', true))
+})
+
+for (const [label, uri] of [
+  ['credentials', "https://o'neil:demo@example.org/creator"],
+  ['encoded query key', "https://example.org/O'Neil?%61pi_key=hidden"],
+]) {
+  for (const [context, type, data] of [
+    ['JSON field', 'json', JSON.stringify({ source: uri })],
+    ['XML text', 'xml ', '<root>' + uri + '</root>'],
+    ['XML attribute', 'xml ', '<root source="' + uri + '"/>'],
+    ['XML character reference', 'xml ', '<root source="' + uri.replace("'", '&apos;') + '"/>'],
+    ['JSON prose', 'json', JSON.stringify({ note: 'Source ' + uri + ' here' })],
+    ['XML prose', 'xml ', '<root>Source ' + uri + ' here</root>'],
+  ]) {
+    test('URI | apostrophe cannot hide ' + label + ' in ' + context, async () => {
+      await assert.rejects(verifyCandidatePng(decoratedPng('caBX', Buffer.from(data), type, true)), { code: 'private_data' })
+    })
+  }
+}
+
+for (const [type, encode] of [
+  ['json', source => JSON.stringify({ source })],
+  ['xml ', source => '<root>' + source + '</root>'],
+]) {
+  const verify = source => verifyCandidatePng(decoratedPng('caBX', Buffer.from(encode(source)), type, true))
+
+  test('URI | adjacent quoted links cannot hide credentials in the second URL in ' + type.trim(), async () => {
+    await assert.rejects(verify("来源 'https://example.org/a'、'https://user:demo@example.org/b'"), { code: 'private_data' })
+  })
+
+  test('URI | bare public host followed by Chinese prose is allowed in ' + type.trim(), async () => {
+    await verify('https://example.org 是公开来源')
+  })
+
+  test('URI | each scheme starts a new check even without spaces in ' + type.trim(), async () => {
+    for (const source of [
+      'https://example.org/aHTTPS://user:demo@example.org/b',
+      "来源（https://example.org/a），‘http://o'neil:demo@example.org/b’",
+      "来源 'https://example.org/a'、'https://example.org/O'Neil?%61pi_key=hidden'",
+      '来源 https://example.org/home/creator、/Users/alice/private.png',
+    ]) await assert.rejects(verify(source), { code: 'private_data' })
+    await verify("来源 'https://example.org/a'、'https://example.org/O'Neil?role=creator'。")
+    await verify('来源（https://example.org/home/creator），「https://example.org/Users/creator」。')
+  })
+
+  test('URI | ambiguous punctuation inside a link cannot mask private data in ' + type.trim(), async () => {
+    for (const source of [
+      '来源 https://o,neil:demo@example.org/b 仅作示例',
+      '来源 https://example.org/a(b)?%61pi_key=hidden 仅作示例',
+    ]) await assert.rejects(verify(source), { code: 'private_data' })
+    await verify('来源 https://example.org/a(b)?role=creator 仅作示例')
+  })
+}
+
+test('XML | public URL paths do not exempt credentials, secrets, query fields or adjacent local paths', async () => {
+  for (const source of [
+    'file:///home/example', 'https://user:pass@example.org/creator', 'http://alice@example.org/path',
+    'https://example.org/home/creator?access_token=abc', 'https://example.org/creator?%61pi_key=hidden',
+    'https://example.org/creator?source=%2Fhome%2Falice', 'https://example.org/creator?label=Bearer%20abcdef',
+    'https://example.org/home/creator /home/alice', 'https://example.org/home/creator /Users/secret',
+    '/home/creator', '/Users/alice/draft', 'C:\\Users\\alice\\draft', '/workspace/private.png',
+  ]) {
+    for (const [type, data] of [['json', JSON.stringify({ source })], ['xml ', '<root>' + source + '</root>']]) {
+      await assert.rejects(verifyCandidatePng(decoratedPng('caBX', Buffer.from(data), type, true)), { code: 'private_data' })
+    }
+  }
 })

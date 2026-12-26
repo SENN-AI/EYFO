@@ -35,7 +35,11 @@ process.on('SIGTERM', () => app.quit());
 
 async function start() {
   const mode = app.commandLine.getSwitchValue('eyes-a22');
-  const probe = !selfCheck && app.commandLine.hasSwitch('user-data-dir')
+  const beta = app.commandLine.getSwitchValue('eyes-a23');
+  const isolatedBeta = !selfCheck && app.commandLine.hasSwitch('user-data-dir')
+    && /[/\\]eyes-a23-[a-zA-Z0-9]{6}[/\\]run$/.test(app.getPath('userData'))
+    && ['pair', 'edit', 'restore'].includes(beta);
+  const probe = isolatedBeta ? 'works-' + beta : !selfCheck && app.commandLine.hasSwitch('user-data-dir')
     && /[/\\]eyes-a22-[a-zA-Z0-9]{6}[/\\]run-\d$/.test(app.getPath('userData'))
     && ['cold', 'measure', 'interaction'].includes(mode) ? mode : undefined;
   const paths = desktopPaths(app.getAppPath(), app.getPath('userData'));

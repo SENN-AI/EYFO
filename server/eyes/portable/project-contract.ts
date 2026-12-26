@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
+import { DOMParser, onWarningStopParsing, type Element as XmlElement } from '@xmldom/xmldom';
 import sharp from 'sharp';
 import { z } from 'zod';
 import { designSchema, hash, id } from './font-guard';
@@ -48,20 +49,20 @@ function scanString(value: string) {
   check(!secret.test(normalized) && !structure.test(normalized) && !localPath.test(normalized), 'private_data');
 }
 
-function scan(value: unknown, depth = 0) {
+function scan(value: unknown, inspect = scanString, depth = 0) {
   check(depth < 64, 'invalid_document');
-  if (typeof value === 'string') scanString(value);
+  if (typeof value === 'string') inspect(value);
   if (!value || typeof value !== 'object') return;
   check(Array.isArray(value) || Object.getPrototypeOf(value) === Object.prototype, 'invalid_document');
   for (const [key, child] of Object.entries(value)) {
-    scanString(key);
+    inspect(key);
     check(!sensitiveKey.test(key.normalize('NFKC').replace(/[^a-z0-9]/gi, '')), 'private_data');
-    scan(child, depth + 1);
+    scan(child, inspect, depth + 1);
   }
 }
 
 // JSON.parse keeps the last duplicate key, which would hide earlier private values.
-function parseDocument(bytes: Buffer) {
+function parseDocument(bytes: Buffer, inspect = scanString) {
   check(bytes.length <= 16 << 20, 'file_too_large');
   try {
     const raw = new TextDecoder('utf8', { fatal: true }).decode(bytes);
@@ -77,7 +78,7 @@ function parseDocument(bytes: Buffer) {
         keys.add(key);
       }
     }
-    scan(value);
+    scan(value, inspect);
     return value;
   } catch (error) {
     if (error instanceof PortableError) throw error;
@@ -151,6 +152,116 @@ export function loadManifest(bytes: Buffer) {
 
 const c2paUuid = Buffer.from('6332706100110010800000aa00389b71', 'hex');
 
+function checkC2paKey(key: string) {
+  check(!sensitiveKey.test(key.normalize('NFKC').replace(/[^a-z0-9]/gi, '')), 'private_data');
+}
+
+const privatePath = /(?:file:|[a-z]:(?:\\|\/(?!\/))|\\\\[\w.-]+\\|~\/|\/(?:Users|home|root|private|var|tmp|etc|Volumes|Applications|Library|System)\/)/i;
+const absolutePath = /(?:^|[\s"'(])\/(?!\/)/;
+
+// Only the path of a parsed web URL is exempt from local-path matching.
+// Never resolve the host or load a linked resource.
+function checkWebUri(raw: string) {
+  try {
+    const url = new URL(raw);
+    const decoded = decodeURIComponent(raw).normalize('NFKC');
+    check(url.hostname && !url.username && !url.password && !/file:/i.test(decoded) && !secret.test(decoded), 'private_data');
+    for (const [key, value] of url.searchParams) {
+      checkC2paKey(key);
+      check(!secret.test(value) && !privatePath.test(value) && !absolutePath.test(value), 'private_data');
+    }
+    const fragment = decodeURIComponent(url.hash.slice(1));
+    check(!privatePath.test(fragment) && !absolutePath.test(fragment), 'private_data');
+  } catch { throw new PortableError('private_data'); }
+}
+
+function checkWebLinks(text: string, structured: boolean) {
+  // A second authority must never be parsed as part of the first URL's path.
+  const parts = text.split(/(?=https?:\/\/)/i);
+  if (structured && parts.length === 1 && /^https?:\/\/\S+$/i.test(text)) checkWebUri(text);
+  return parts.map(part => {
+    const token = part.match(/^https?:\/\/[^\s<>"\\\x00-\x1f]+/i)?.[0];
+    if (!token) return part;
+    const boundary = token.search(/[“”‘’「」『』《》【】、。,()]/);
+    // Commas and parentheses can also occur inside userinfo or paths. Check
+    // the wider interpretation if splitting could hide credentials or a query.
+    if (boundary >= 0 && /[@?&%]/.test(token.slice(boundary))) checkWebUri(token);
+    let end = boundary < 0 ? token.length : boundary;
+    // Keep internal apostrophes and leave all surrounding prose for path checks.
+    while (end > 0 && /['.!?;:]/.test(token[end - 1])) end--;
+    checkWebUri(token.slice(0, end));
+    return ' ' + part.slice(end);
+  }).join('');
+}
+
+// Provenance may contain public URIs and self#jumbf links. Apply the project
+// secret rules without treating those links as local paths or canvas copy.
+function scanC2paText(value: string, structured = true) {
+  const text = value.normalize('NFKC').replace(/\\\//g, '/');
+  const outside = checkWebLinks(text, structured);
+  check(!secret.test(text) && !privatePath.test(outside) && !(structured && absolutePath.test(outside)), 'private_data');
+  for (const [, key] of text.matchAll(/\b([\w.-]{1,128})["']?\s*[:=]/g)) {
+    checkC2paKey(key);
+  }
+}
+
+function scanC2paXml(payload: Buffer) {
+  function visit(element: XmlElement, depth: number) {
+    check(depth < 64, 'private_metadata');
+    checkC2paKey(element.localName ?? element.nodeName);
+    for (let i = 0; i < element.attributes.length; i++) {
+      const attribute = element.attributes.item(i)!;
+      checkC2paKey(attribute.localName ?? attribute.nodeName);
+      scanC2paText(attribute.value);
+    }
+    for (let child = element.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 1) visit(child as XmlElement, depth + 1);
+      else if (child.nodeValue) scanC2paText(child.nodeValue);
+    }
+  }
+  try {
+    const text = new TextDecoder('utf8', { fatal: true }).decode(payload);
+    check(!/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(text), 'private_data');
+    const parser = new DOMParser({ onError: onWarningStopParsing });
+    const doc = parser.parseFromString(text, 'application/xml');
+    check(doc.documentElement && !doc.doctype, 'private_data');
+    visit(doc.documentElement, 0);
+    // A comment or CDATA boundary must not split a secret into harmless pieces.
+    scanC2paText(doc.documentElement.textContent ?? '');
+  } catch {
+    // Parser diagnostics can include the private source. Never propagate them.
+    throw new PortableError('private_data');
+  }
+}
+
+function scanC2paChildren(data: Buffer, depth = 0) {
+  check(depth < 32, 'private_metadata');
+  let offset = 0;
+  while (offset < data.length) {
+    const remaining = data.length - offset;
+    // Some stores carry a plain text tail after the description.
+    if (remaining < 8 || data[offset] !== 0) {
+      scanC2paText(data.toString('utf8', offset));
+      return;
+    }
+    const length = data.readUInt32BE(offset);
+    const type = data.toString('latin1', offset + 4, offset + 8);
+    const header = length === 1 ? 16 : 8;
+    check(remaining >= header, 'private_metadata');
+    const size = length === 1 ? Number(data.readBigUInt64BE(offset + 8)) : length || remaining;
+    check(size >= header && size <= remaining, 'private_metadata');
+    const payload = data.subarray(offset + header, offset + size);
+    if (type === 'jumb') scanC2paChildren(payload, depth + 1);
+    else {
+      scanC2paText(payload.toString('utf8'), false);
+      if (type === 'xml ') scanC2paXml(payload);
+      // Decode escaped keys/values and reject duplicate keys as in project JSON.
+      if (type === 'json') parseDocument(payload, scanC2paText);
+    }
+    offset += size;
+  }
+}
+
 // Standard C2PA Content Credentials (PNG caBX chunk, JUMBF superbox).
 // Accept at most one bounded C2PA manifest store box on non-preview raster
 // assets while continuing to reject forged/arbitrary chunks and private data.
@@ -161,6 +272,7 @@ function checkC2paBox(data: Buffer) {
   const descLength = data.readUInt32BE(8);
   check(descLength >= 25 && 8 + descLength <= data.length && data.toString('latin1', 12, 16) === 'jumd', 'private_metadata');
   check(data.subarray(16, 32).equals(c2paUuid), 'private_metadata');
+  scanC2paChildren(data.subarray(8));
 }
 
 // Raster assets stay byte-identical. Reject private metadata, extra payloads
@@ -168,22 +280,23 @@ function checkC2paBox(data: Buffer) {
 function checkEnvelope(bytes: Buffer, format: string, preview: boolean) {
   if (format === 'png') {
     let offset = 8;
-    let c2paChunks = 0;
+    let provenance: { start: number; end: number } | undefined;
     const allowed = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'sRGB', 'gAMA', 'pHYs', 'cHRM', 'bKGD', 'sBIT']);
     while (offset + 12 <= bytes.length) {
       const length = bytes.readUInt32BE(offset);
       const type = bytes.toString('latin1', offset + 4, offset + 8);
       check(offset + 12 + length <= bytes.length, 'invalid_image');
       if (type === 'caBX') {
-        check(!preview && ++c2paChunks === 1, 'private_metadata');
-        checkC2paBox(bytes.subarray(offset + 8, offset + 8 + length));
+        check(!preview && !provenance, 'private_metadata');
+        provenance = { start: offset + 8, end: offset + 8 + length };
+        checkC2paBox(bytes.subarray(provenance.start, provenance.end));
       } else {
         check(allowed.has(type), 'private_metadata');
       }
       offset += 12 + length;
       if (type === 'IEND') {
         check(offset === bytes.length, 'unexpected_payload');
-        return;
+        return provenance;
       }
     }
     throw new PortableError('invalid_image');
@@ -213,14 +326,25 @@ async function verifyRaster(bytes: Buffer, preview: boolean) {
     const meta = await image.metadata();
     check((preview ? meta.format === 'png' : ['png', 'jpeg', 'webp'].includes(meta.format ?? '')) &&
       (meta.pages ?? 1) === 1, 'invalid_image');
-    checkEnvelope(bytes, meta.format!, preview);
+    const provenance = checkEnvelope(bytes, meta.format!, preview);
     check(!meta.exif && !meta.xmp && !meta.iptc && !meta.comments?.length, 'private_metadata');
-    check(!/\/Users\/|[a-z]:\\\w+\\|Bearer [a-z0-9_-]{5,}|(?:api_key|access_token|password|authorization)\s*[:=]/i.test(bytes.toString('latin1')), 'private_data');
+    // The checked caBX payload has URI context. Keep the raw guard on every
+    // other byte, including the PNG chunk header and CRC.
+    const parts = provenance ? [bytes.subarray(0, provenance.start), bytes.subarray(provenance.end)] : [bytes];
+    for (const part of parts) {
+      check(!/\/Users\/|[a-z]:\\\w+\\|Bearer [a-z0-9_-]{5,}|(?:api_key|access_token|password|authorization)\s*[:=]/i.test(part.toString('latin1')), 'private_data');
+    }
     await image.resize(1, 1).raw().toBuffer();
   } catch (error) {
     if (error instanceof PortableError) throw error;
     throw new PortableError('invalid_image');
   }
+}
+
+// Generated PNGs are original assets. Keep legitimate C2PA provenance intact.
+export async function verifyCandidatePng(bytes: Buffer) {
+  check(bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a', 'invalid_image');
+  await verifyRaster(bytes, false);
 }
 
 export async function verifyFile(m: Manifest, ref: FileRef, bytes: Buffer) {

@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, lstat } from 'node:fs/promises';
+import { mkdir, realpath } from 'node:fs/promises';
 import sharp from 'sharp';
 import { exportFolder, exportFile } from '../../desktop/platform/exports';
 import { publishOnce } from './atomic-file';
+import { bindDirectory } from './portable/path-guard';
 import { digest } from './agents/store';
 import { chosen } from './candidates';
 import type { Project } from './selection';
@@ -56,10 +57,13 @@ export async function exportPng(workspace: string, project: Project, image: (id:
     }
   }
   const { format, width, height } = await sharp(bytes).metadata();
-  const dir = exportFolder(workspace);
+  const home = await realpath(workspace);
+  const dir = exportFolder(home);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const name = 'EYES-' + randomUUID() + '.png';
-  if (format !== 'png' || !(await lstat(dir)).isDirectory() || (await project.snapshot()) !== board
-    || !active() || !(await publishOnce(exportFile(workspace, name), bytes)).equals(bytes)) throw new Error('Export failed');
+  const verify = bindDirectory(dir);
+  const canExport = () => { verify(); return active(); };
+  if (format !== 'png' || (await project.snapshot()) !== board ||
+    !(await publishOnce(exportFile(home, name), bytes, canExport)).equals(bytes)) throw new Error('Export failed');
   return { name, width, height };
 }

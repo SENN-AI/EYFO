@@ -373,6 +373,7 @@ export async function openProject(workspace: string) {
 
   return {
     checkImage, image, apply, readAsset, submitCandidate, candidates, candidateImage,
+    currentVersion: () => snapshot.board.updatedAt,
     snapshot: async () => snapshot,
     workspace: async () => ({
       defaultProjectId: projectId,

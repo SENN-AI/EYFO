@@ -19,6 +19,8 @@ export interface Submission {
   plan: Omit<Plan, 'referenceCount' | 'mask'>;
   evidence: Parameters<typeof preflight>[1];
   confirmedDiff?: string;
+  // Service-only intent. This field is never accepted on the wire.
+  firstDrawing?: true;
 }
 
 export function prepare(input: Submission) {
@@ -26,10 +28,14 @@ export function prepare(input: Submission) {
   const images = parse(z.array(z.strictObject({
     id, role: z.enum(['reference', 'mask']), bytes: z.instanceof(Uint8Array).refine(b => b.length > 0),
   })), input.images).map(image => ({ ...image, bytes: Buffer.from(image.bytes) }));
+  if (input.firstDrawing && (run.mode !== 'managed' || run.tool !== 'codex-image-generation' ||
+    run.slots.length !== 1 || run.cost !== 'unknown' || images.length)) {
+    throw new AuthorityError('unsupported', '首次生图只支持单张纯文字请求');
+  }
   const { diff, model, tier, final, transparent } = preflight({
     ...input.plan, referenceCount: images.filter(i => i.role === 'reference').length,
     mask: images.some(i => i.role === 'mask'),
-  }, input.evidence, run, input.confirmedDiff);
+  }, input.evidence, run, input.confirmedDiff, input.firstDrawing);
   const scope = { ...run, count: run.slots.length, model, tier, transparent, diff,
     references: images.map(({ id, role, bytes }) => ({ id, role, sha256: digest(bytes) })) };
   return { scope, fingerprint: digest(JSON.stringify(scope)), images, prompt: final };

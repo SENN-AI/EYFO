@@ -67,13 +67,13 @@ function layout(template: Template, input: PosterBrief) {
 
 // Only this phase has an execution dependency. Approval, event/file binding,
 // duplicate request protection and pending verification remain with AgentHub.
-export async function generatePosters(hub: AgentHub, template: Template, raw: PosterBrief, options: RenderOptions = {}) {
+export async function generatePosters(hub: AgentHub | { local: Record<Slot, Buffer> }, template: Template, raw: PosterBrief, options: RenderOptions = {}) {
   const input = brief.parse(raw);
   const { projectId, boardId, intentVersionId, executionVersionId, backgrounds, width, height } = input;
   check(new Set(backgrounds.map(b => b.requestId)).size === backgrounds.length, 'duplicate_request');
   const { canvas, templateRef, product, text, appliedPreferences } = layout(template, input);
   const original = Buffer.from(input.product.bytes);
-  const assets = new Map([[product.assetId, { bytes: original, name: input.product.name }]]);
+  const assets = new Map<string, { bytes: Buffer; name: string }>([[product.assetId, { bytes: original, name: input.product.name }]]);
   const candidates = new Map<Slot, Artwork>();
   const receipts: { slot: Slot; event: string; hash: string; width: number; height: number }[] = [];
   const draft = (assetId: string, hash: string) => designSchema.parse({
@@ -99,8 +99,21 @@ export async function generatePosters(hub: AgentHub, template: Template, raw: Po
     images: [], transparent: false,
   }));
   let failure: { slot: Slot; reason: string } | undefined;
+  async function addBackground(slot: Slot, bytes: Buffer, hash: string) {
+    const assetId = randomUUID();
+    await verifyFile(manifest, { path: fileName('asset', assetId), sha256: hash }, bytes);
+    const artwork = await renderPoster(draft(assetId, hash), new Map([[assetId, bytes], [product.assetId, original]]), options);
+    candidates.set(slot, artwork);
+    assets.set(assetId, { bytes, name: '背景-' + slot });
+  }
   for (const request of requests) {
     const slot = request.slot as Slot;
+    // Built-in offline artwork has no provider, approval or generation receipt.
+    if ('local' in hub) {
+      const bytes = Buffer.from(hub.local[slot]);
+      await addBackground(slot, bytes, digest(bytes));
+      continue;
+    }
     // As with generationService, the first authorized output can verify a
     // pending tool. The hub still checks the exact approval and native event.
     if (hub.capabilities('execution', request.adapter, request.model).raster !== 'verified') request.purpose = 'verify';
@@ -114,12 +127,7 @@ export async function generatePosters(hub: AgentHub, template: Template, raw: Po
     const { event, hash, file, width, height } = result.candidate;
     const bytes = await readFile(file);
     check(event && digest(bytes) === hash && !receipts.some(r => r.event === event), 'invalid_background');
-    const assetId = randomUUID();
-    await verifyFile(manifest, { path: fileName('asset', assetId), sha256: hash }, bytes);
-    const design = draft(assetId, hash);
-    const artwork = await renderPoster(design, new Map([[assetId, bytes], [product.assetId, original]]), options);
-    candidates.set(slot, artwork);
-    assets.set(assetId, { bytes, name: '背景-' + slot });
+    await addBackground(slot, bytes, hash);
     receipts.push({ slot, event, hash, width, height });
   }
   return {
@@ -129,6 +137,8 @@ export async function generatePosters(hub: AgentHub, template: Template, raw: Po
       check(artwork, 'unknown_candidate');
       return { design: structuredClone(artwork.design), png: Buffer.from(artwork.png) };
     },
+    saveCandidates: (root: string, stageParent: string, active?: () => boolean) =>
+      saveSelection(root, { projectId, boardId }, assets, candidates, undefined, stageParent, active),
     saveSelection: (root: string, slot: Slot) => saveSelection(root, { projectId, boardId }, assets, candidates, slot),
   };
 }

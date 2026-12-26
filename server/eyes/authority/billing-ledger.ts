@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { rejectProject } from '../../../desktop/platform/cli';
 import { digest } from '../agents/store';
-import type { Approval } from '../agents/hub';
+import type { Approval, SubmissionGate } from '../agents/hub';
 import { AuthorityError, hash, id, parse } from './command-guard';
 import { ApprovalGuard, prepare, slots, type Prepared, type Submission } from './approval-guard';
 import { TamperRecovery } from './tamper-recovery';
@@ -23,18 +23,23 @@ const entry = z.strictObject({
   schemaVersion: z.literal(1),
   event: z.discriminatedUnion('kind', [
     intent, receipt.extend({ kind: z.literal('receipt') }),
-    z.strictObject({ kind: z.enum(['pre_submit_failed', 'submitted', 'canceled', 'pending_verification']) }),
+    z.strictObject({ kind: z.literal('pre_submit_failed'), reason: z.literal('codex_auth_binding_failed').optional() }),
+    z.strictObject({ kind: z.enum(['submitted', 'canceled', 'pending_verification']) }),
   ]),
 });
 type Event = z.infer<typeof entry>['event'];
 type Intent = z.infer<typeof intent>;
+type Preflight = { preflight: 'codex_auth_binding_failed' };
+type Send = (submitted: SubmissionGate) => Promise<Receipt | Preflight | undefined>;
 type State = {
+  reason?: Preflight['preflight'];
   intent: Intent; results: Receipt['results']; canceled: boolean;
   stage: 'intent' | 'pre_submit_failed' | 'submitted' | 'pending_verification';
 };
 interface Provider {
   recipient: string; tool: string; identity: string; generation: string; mode: 'external' | 'managed';
-  submit(input: Prepared): Promise<Receipt | undefined>;
+  adapterPreflight?: true;
+  submit(input: Prepared, submitted: SubmissionGate): ReturnType<Send>;
   lookup(requestId: string): Promise<Receipt | undefined>;
 }
 const providerKey = (p: Pick<Provider, 'mode' | 'recipient' | 'tool' | 'identity'>) =>
@@ -53,6 +58,7 @@ function apply(state: State | undefined, event: Event): State {
     case 'pre_submit_failed':
       if (state.stage !== 'intent' || state.canceled) throw conflict();
       state.stage = event.kind;
+      if (event.kind === 'pre_submit_failed' && event.reason) state.reason = event.reason;
       break;
     case 'canceled': state.canceled = true; break;
     case 'pending_verification':
@@ -81,7 +87,7 @@ function view(state: State) {
   const status = canceled ? 'canceled' : stage === 'pre_submit_failed' ? stage
     : results.length !== intent.slots.length ? 'pending_verification'
     : successes === 0 ? 'failed' : successes === results.length ? 'completed' : 'partial_success';
-  return { requestId: intent.requestId, slots: intent.slots, mode: intent.mode, status, results };
+  return { requestId: intent.requestId, slots: intent.slots, mode: intent.mode, status, results, ...(state.reason && { reason: state.reason }) };
 }
 
 type Completion = Promise<ReturnType<typeof view> | undefined>;
@@ -255,6 +261,39 @@ export class BillingLedger {
     finally { clearTimeout(timer); }
   }
 
+  // A managed CLI can spend time preparing a private login and starting up.
+  // Fence the actual adapter submission, and close the fence on preflight
+  // timeout so a late startup can never send after a terminal failure.
+  async #dispatch(requestId: string, send: Send, onTimeout?: TimeoutHandler) {
+    let submitted = false;
+    let closed = false;
+    let reason: Preflight['preflight'] | undefined;
+    const deadline = performance.now() + this.#timeoutMs;
+    const mark: SubmissionGate = claim => {
+      // Do not rely on timer dispatch: a slow synchronous preflight may
+      // already have exhausted the budget before the event loop resumes.
+      if (closed || submitted || performance.now() >= deadline) throw conflict();
+      claim();
+      this.#append(requestId, { kind: 'submitted' });
+      submitted = true;
+    };
+    const answer = await this.#wait(requestId, async () => {
+      const result = await send(mark);
+      if (result && 'preflight' in result) {
+        if (result.preflight === 'codex_auth_binding_failed') reason = result.preflight;
+        return;
+      }
+      return submitted ? result : undefined;
+    }, completion => {
+      closed = true;
+      if (submitted) onTimeout?.(completion);
+    });
+    closed = true;
+    if (submitted) return answer;
+    this.release(requestId);
+    return view(this.#append(requestId, { kind: 'pre_submit_failed', ...(reason && { reason }) }).state);
+  }
+
   async reconcile(requestId: string, provider: Pick<Provider, 'mode' | 'lookup' | 'recipient' | 'tool' | 'identity'>) {
     const state = this.#require(requestId);
     const proof = this.#proofs.get(requestId);
@@ -270,7 +309,7 @@ export class BillingLedger {
 
   // A calibration is a single, text-only, explicitly approved verification
   // request. It cannot assert raster evidence or mint live adoption rights.
-  async verifyImage(scope: Approval, generation: string, send: () => Promise<Receipt | undefined>,
+  async verifyImage(scope: Approval, generation: string, send: Send,
     onTimeout: TimeoutHandler) {
     const { request, recipient, identity, fingerprint } = scope;
     const { requestId, slot, adapter: tool } = request;
@@ -282,8 +321,7 @@ export class BillingLedger {
       providerHash: providerKey({ mode: 'managed', tool, recipient, identity }),
     }));
     if (!claim.added) return view(claim.state);
-    this.#append(requestId, { kind: 'submitted' });
-    const answer = await this.#wait(requestId, send, onTimeout);
+    const answer = await this.#dispatch(requestId, send, onTimeout);
     return answer ?? view(this.#append(requestId, { kind: 'pending_verification' }).state);
   }
 
@@ -335,10 +373,13 @@ export class BillingLedger {
     } catch {
       return view(this.#append(requestId, { kind: 'pre_submit_failed' }).state);
     }
-    this.#append(requestId, { kind: 'submitted' });
     if (recovery) this.#proofs.set(requestId, { fingerprint, recovery, provider: new WeakRef(provider),
       remaining: new Set(slots), successes: new Map() });
-    const answer = await this.#wait(requestId, () => provider.submit(prepared), options.onTimeout);
+    const answer = await this.#dispatch(requestId, submitted => {
+      // Direct providers have no separate AgentStore reservation.
+      if (mode !== 'managed' || !provider.adapterPreflight) submitted(() => {});
+      return provider.submit(prepared, submitted);
+    }, options.onTimeout);
     return answer ?? this.reconcile(requestId, provider);
   }
 }

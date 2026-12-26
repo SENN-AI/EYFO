@@ -7,9 +7,11 @@ import { generationEvidence, markdown, requireWindowsTurns, visionEvidence } fro
 import { setup } from './t05-fixture.mjs'
 
 test('A40 isolated receipts bind exact crops, four stages, event, review and adopted bytes without exposing private fields', async t => {
+  // setup writes the unadopted board checked below. Start the evidence
+  // window before that write, even when the runner takes over 100 ms.
+  const since = Date.now()
   const w = await setup(t)
   const root = join(w.root, 'eyes-agents')
-  const since = Date.now() - 100
   assert.equal((await w.verify()).status, 'verified')
   const vision = visionEvidence(w.root, since)
   assert.equal(vision.reader, 'agy-understanding')

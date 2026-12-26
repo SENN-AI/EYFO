@@ -33,11 +33,15 @@ export async function connectAuthority(
         ? { type: 'start', pid: process.pid, workspace, token, ttlMs }
         : { type: 'rotate', token });
     });
+    const clockSkewMs = 50;
     const remaining = reply.expiresAt - Date.now();
-    if (stopped || remaining <= 0 || remaining > ttlMs) throw new Error('Invalid authority reply');
+    // Absorb coarse Windows cross-process Date.now() tick skew without ever
+    // extending the local monotonic deadline or rotation timer beyond ttlMs.
+    if (stopped || remaining <= 0 || remaining > ttlMs + clockSkewMs) throw new Error('Invalid authority reply');
+    const bounded = Math.min(remaining, ttlMs);
     timer = setTimeout(() => void renew().catch(() => { if (!stopped) onFailure(); }),
-      Math.max(0, remaining - leadMs));
-    return { token, expiresAt: reply.expiresAt, deadline: performance.now() + remaining, port: reply.port };
+      Math.max(0, bounded - leadMs));
+    return { token, expiresAt: reply.expiresAt, deadline: performance.now() + bounded, port: reply.port };
   }
 
   let current = await issue(true);

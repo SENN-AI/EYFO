@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   digest, directoryEntries, filesOf, loadManifest, openPortableProject, serializeManifest, verifyFile, type Manifest,
 } from './project-contract';
-import { check, PortableError, projectRoot, readProjectFile, resolveFile } from './path-guard';
+import { check, PortableError, projectRoot, readProjectFile, resolveFile, verifyBoundary } from './path-guard';
 
 type Stage = 'begin' | 'writing_manifest' | 'writing_file' | 'linked' | 'registered' | 'before_commit';
 interface Save {
@@ -13,6 +13,7 @@ interface Save {
   expectedHead: string | null;
   // Only new files. Keys must exactly match the derived names, never source paths.
   files: ReadonlyMap<string, Buffer>;
+  active?: () => boolean;
   checkpoint?: (stage: Stage) => void;
 }
 type Owned = { path: string; dev: bigint; ino: bigint; peer?: string };
@@ -41,6 +42,7 @@ async function ownedPath(root: string, file: Owned) {
   } else {
     check(stat.nlink === 1n, 'unsafe_link');
   }
+  verifyBoundary();
   return target;
 }
 
@@ -180,16 +182,22 @@ async function reclaimPart(base: string, pending: string, data: Map<string, Buff
   if (result.proof) await removeOwned(base, result.proof);
 }
 
-function assertAppend(previous: Manifest, next: Manifest) {
+// A reopened recovery may have accumulated more than one later revision.
+// Its entire protected prefix must still match the source of the recovery.
+export function assertContinuation(previous: Manifest, next: Manifest) {
   check(previous.projectId === next.projectId && previous.board.boardId === next.board.boardId &&
-    next.versions.length === previous.versions.length + 1 &&
     next.versions.at(-1)?.versionId === next.currentVersionId &&
-    isDeepStrictEqual(previous.versions, next.versions.slice(0, -1)) &&
+    isDeepStrictEqual(previous.versions, next.versions.slice(0, previous.versions.length)) &&
     isDeepStrictEqual(previous.assets, next.assets.slice(0, previous.assets.length)) &&
     isDeepStrictEqual(previous.history, next.history.slice(0, previous.history.length)), 'immutable_history');
   for (const node of previous.board.nodes) {
     if (node.locked) check(isDeepStrictEqual(node, next.board.nodes.find(n => n.nodeId === node.nodeId)), 'locked_node');
   }
+}
+
+function assertAppend(previous: Manifest, next: Manifest) {
+  check(next.versions.length === previous.versions.length + 1, 'immutable_history');
+  assertContinuation(previous, next);
 }
 
 async function head(root: string) {
@@ -351,6 +359,8 @@ async function commit(base: string, save: Save, restore: boolean) {
     const target = await resolveFile(base, 'manifest.json');
     check(await head(base) === current, 'stale_head');
     save.checkpoint?.('before_commit');
+    check(!save.active || save.active(), 'expired');
+    verifyBoundary();
     await rename(stagedPath, target);
   } catch (error) {
     await cleanup(base, [...owned.reverse(), ...staged.reverse()], current);
@@ -370,16 +380,17 @@ export async function savePortableProject(root: string, save: Save) {
   }
 }
 
-export async function recoverToDirectory(source: string, destination: string) {
+export async function recoverToDirectory(source: string, destination: string, active?: () => boolean, expectedSource?: string) {
   try {
     const base = await projectRoot(destination);
     check(!(await readdir(base)).length, 'destination_not_empty');
     const opened = await openPortableProject(source);
     check(!opened.readOnly, 'read_only_schema');
     check(!opened.missingAssets.length, 'relocate_asset');
+    check(!expectedSource || opened.manifestHash === expectedSource, 'stale_head');
     const files = new Map<string, Buffer>();
     for (const ref of filesOf(opened.manifest)) files.set(ref.path, await readProjectFile(source, ref.path));
-    return await write(base, { manifest: opened.manifest, expectedHead: null, files }, true);
+    return await write(base, { manifest: opened.manifest, expectedHead: null, files, active }, true);
   } catch (error) {
     return failure(error);
   }

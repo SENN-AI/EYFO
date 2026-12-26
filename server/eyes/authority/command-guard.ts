@@ -7,7 +7,7 @@ export type Group = z.infer<typeof group>;
 export const target = z.strictObject({ projectId: id, boardId: id, nodeId: id });
 export type Target = z.infer<typeof target>;
 
-type Code = 'invalid_input' | 'forbidden' | 'wrong_scope' | 'locked' | 'stale_version' | 'unknown_target'
+type Code = 'geometry_overflow' | 'invalid_input' | 'forbidden' | 'wrong_scope' | 'locked' | 'stale_version' | 'unknown_target'
   | 'slot_conflict' | 'request_conflict' | 'approval_required' | 'prompt_conflict' | 'unsupported'
   | 'paused' | 'invalid_artifact' | 'storage_failure' | 'billing_risk' | 'isolation_required';
 export class AuthorityError extends Error {

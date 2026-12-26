@@ -134,3 +134,27 @@ test('A12 verification cannot cross tools, accounts, models or capability genera
   delete run.evidence.generation;
   assert.throws(() => prepare(run), { code: 'unsupported' });
 });
+
+test('first drawing grant is bound to one managed Codex text-only verification, never a general capability bypass', () => {
+  const run = submission();
+  const tool = 'codex-image-generation';
+  run.evidence = { ...run.evidence, tool, capabilities: {} };
+  run.execution = { ...run.execution, tool, cost: 'unknown' };
+  run.images = [];
+  assert.throws(() => prepare(run), { code: 'unsupported' });
+  run.firstDrawing = true;
+  const grant = approve(run);
+  for (const change of [
+    { execution: { ...run.execution, mode: 'external' } },
+    { execution: { ...run.execution, slots: ['a', 'b'] } },
+    { execution: { ...run.execution, cost: submission().execution.cost } },
+    { execution: { ...run.execution, tool: 'codex' } },
+    { plan: { ...run.plan, transparent: true } },
+    { plan: { ...run.plan, final: 'changed' } },
+    { plan: { ...run.plan, locks: [{ kind: 'subject', id: 'a', constraint: 'locked' }] } },
+    { images: submission().images },
+    { evidence: { ...run.evidence, capabilities: { raster: 'unsupported' } } },
+  ]) assert.throws(() => prepare({ ...run, ...change }), { code: 'unsupported' });
+  assert.throws(() => grant.consume({ ...run, firstDrawing: undefined,
+    evidence: { ...run.evidence, capabilities: { raster: 'verified' } } }), { code: 'approval_required' });
+});

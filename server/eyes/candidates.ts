@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { projectPaths } from '../../desktop/platform';
 import { finishRegistration, inspectPublished, publishOnce, readPublished } from './atomic-file';
 import { digest } from './agents/store';
+import { verifyCandidatePng } from './portable/project-contract';
 import { contentVersion, region, type Project } from './selection';
 
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
@@ -11,7 +12,7 @@ const receipt = z.strictObject({
   schemaVersion: z.literal(1), id: z.uuid(), createdAt: z.iso.datetime(), base: hash,
   inputs: z.array(region.extend({ assetId: z.string().regex(/^img_[a-f0-9]{32}$/), source: hash, hash })).max(4),
   intent: hash, execution: hash, event: hash, hash, width: z.int().positive(), height: z.int().positive(),
-  reader: z.enum(['agy-understanding', 'codex-vision']), writer: z.literal('codex-image-generation'),
+  reader: z.enum(['agy-understanding', 'codex-vision']).nullable(), writer: z.literal('codex-image-generation'),
   reviewInput: hash,
 });
 export type Candidate = z.infer<typeof receipt>;
@@ -37,6 +38,7 @@ export function gallery(workspace: string, project: Project) {
   async function verifiedImage(id: string, sha256: string) {
     const bytes = await readPublished(await path(id, '.png'));
     if (digest(bytes) !== sha256) throw new Error('Candidate changed');
+    await verifyCandidatePng(bytes);
     return bytes;
   }
   async function displayImage(board: Board, record: Candidate) {
@@ -63,6 +65,7 @@ export function gallery(workspace: string, project: Project) {
     const image = await path(id, '.png');
     const stored = await inspectPublished(image);
     if (digest(stored.bytes) !== entry.hash) throw new Error('Candidate changed');
+    await verifyCandidatePng(stored.bytes);
     await readPublished(image, stored.owner, stored.bytes);
     await save(id, '.json', Buffer.from(JSON.stringify(entry)));
     await finishRegistration(marker, bytes);
@@ -73,6 +76,7 @@ export function gallery(workspace: string, project: Project) {
     async register(raw: Candidate, bytes: Buffer) {
       const entry = receipt.parse(raw);
       if (entry.reviewInput !== entry.hash || digest(bytes) !== entry.hash) throw new Error('Invalid result');
+      await verifyCandidatePng(bytes);
       const data = Buffer.from(JSON.stringify(entry));
       const file = await path(entry.id, '.json');
       const existing = await readPublished(file).catch(error => {
@@ -124,19 +128,20 @@ export function gallery(workspace: string, project: Project) {
       }
       return records.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     },
-    async adopt(id: string, version: string, active: () => boolean, reservedHash: string) {
+    async adopt(id: string, version: string, active: () => boolean, reservedHash: string, position?: { x: number; y: number }) {
       const record = await load(id);
       if (record.hash !== reservedHash) throw new Error('Changed candidate');
       const board = await project.snapshot();
       if (contentVersion(board) !== record.base || chosen(board) === id) throw new Error('Stale candidate');
       const source = board.blocks.find(b => b.blockId === record.inputs[0]?.id);
-      if (!source) throw new Error('Missing source');
+      if (!source && (record.reader !== null || record.inputs.length)) throw new Error('Missing source');
       for (const input of record.inputs) {
         if (digest(await project.readAsset(input.assetId, false)) !== input.source) throw new Error('Changed source');
       }
       return project.apply(version, { kind: 'import', adoption: id, expectedHash: reservedHash,
         bytes: (await verifiedImage(id, reservedHash)).toString('base64'), name: '已采纳 · AI 生成',
-        position: { x: Math.max(...board.blocks.map(b => b.position.x + b.size.width)) + 48, y: source.position.y },
+        position: position ?? { x: board.blocks.length ? Math.max(...board.blocks.map(b => b.position.x + b.size.width)) + 48 : 96,
+          y: source?.position.y ?? 64 },
       }, active);
     },
   };

@@ -1,4 +1,4 @@
-import { type CliEntry, type CliName, type CliResolver, codexLogin, macCliResolver, versionOf } from '../../../desktop/platform/cli';
+import { type CliEntry, type CliName, type CliResolver, codexLogin, createCliPlatform, versionOf } from '../../../desktop/platform';
 import type { ProcessOwner } from '../../../desktop/platform/process';
 import { AgentStore, digest } from './store';
 
@@ -19,7 +19,7 @@ export interface DiscoveryOptions {
 
 // Only the authority supplies identity readers and user-confirmed paths.
 export async function discover(store: AgentStore, options: DiscoveryOptions) {
-  const { projects, name, owner, identity, confirmedPath, resolver = macCliResolver } = options;
+  const { projects, name, owner, identity, confirmedPath } = options;
   const reset = (status: 'not_installed' | 'auth_invalid' | 'pending_verification') => {
     store.observe(name, null);
     return { status } as const;
@@ -28,6 +28,7 @@ export async function discover(store: AgentStore, options: DiscoveryOptions) {
   let version: string;
   let user: Identity;
   try {
+    const resolver = options.resolver ?? (await createCliPlatform(owner).prepare(name, projects, confirmedPath)).resolver;
     entry = resolver.resolve(name, projects, confirmedPath);
     if (!entry) return reset('not_installed');
     version = await versionOf(entry, owner);
