@@ -180,7 +180,10 @@ function checkWebUri(raw: string) {
 // secret rules without treating those links as local paths or canvas copy.
 function scanC2paText(value: string, structured = true) {
   const text = value.normalize('NFKC').replace(/\\\//g, '/');
-  const outside = text.replace(/https?:\/\/[^\s<>"'\\\x00-\x1f]+/gi, checkWebUri);
+  // Parse decoded fields intact before extracting links from prose. Apostrophes
+  // are valid inside a URL, including in userinfo and before a query string.
+  if (structured && /^\s*https?:\/\//i.test(text)) checkWebUri(text.trim());
+  const outside = text.replace(/https?:\/\/[^\s<>"\\\x00-\x1f]+/gi, checkWebUri);
   check(!secret.test(text) && !privatePath.test(outside) && !(structured && absolutePath.test(outside)), 'private_data');
   for (const [, key] of text.matchAll(/\b([\w.-]{1,128})["']?\s*[:=]/g)) {
     checkC2paKey(key);

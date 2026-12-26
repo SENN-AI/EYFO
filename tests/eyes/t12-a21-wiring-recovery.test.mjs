@@ -2409,7 +2409,8 @@ test('XML | public HTTP paths survive unchanged through verification, gallery an
   const f = await fixture(t)
   f.persist = true
   const source = 'https://example.org/home/creator'
-  const xml = '<x:meta xmlns:x="http://ns.adobe.com/xap/1.0/" x:source="' + source + '"><x:url>https://example.org/Users/creator</x:url></x:meta>'
+  const creator = "https://example.org/O'Neil?role=creator"
+  const xml = '<x:meta xmlns:x="http://ns.adobe.com/xap/1.0/" x:source="' + source + '" x:creator="' + creator + '"><x:url>https://example.org/Users/creator</x:url></x:meta>'
   f.output = decoratedPng('caBX', Buffer.from(xml), 'xml ', true)
   const offer = await f.command('preview', await directPlan(f))
   assert.equal((await f.confirm(offer)).status, 'unreviewed')
@@ -2419,8 +2420,26 @@ test('XML | public HTTP paths survive unchanged through verification, gallery an
   const adopted = await f.command('adopt', { id, version: await f.version() })
   assert.deepEqual(await (await openProject(f.workspace)).readAsset(adopted.blocks.at(-1).data.assetId, false), f.output)
   assert.deepEqual(f.calls, ['verify'])
-  await verifyCandidatePng(decoratedPng('caBX', Buffer.from(JSON.stringify({ source })), 'json', true))
+  await verifyCandidatePng(decoratedPng('caBX', Buffer.from(JSON.stringify({ source, creator })), 'json', true))
 })
+
+for (const [label, uri] of [
+  ['credentials', "https://o'neil:demo@example.org/creator"],
+  ['encoded query key', "https://example.org/O'Neil?%61pi_key=hidden"],
+]) {
+  for (const [context, type, data] of [
+    ['JSON field', 'json', JSON.stringify({ source: uri })],
+    ['XML text', 'xml ', '<root>' + uri + '</root>'],
+    ['XML attribute', 'xml ', '<root source="' + uri + '"/>'],
+    ['XML character reference', 'xml ', '<root source="' + uri.replace("'", '&apos;') + '"/>'],
+    ['JSON prose', 'json', JSON.stringify({ note: 'Source ' + uri + ' here' })],
+    ['XML prose', 'xml ', '<root>Source ' + uri + ' here</root>'],
+  ]) {
+    test('URI | apostrophe cannot hide ' + label + ' in ' + context, async () => {
+      await assert.rejects(verifyCandidatePng(decoratedPng('caBX', Buffer.from(data), type, true)), { code: 'private_data' })
+    })
+  }
+}
 
 test('XML | public URL paths do not exempt credentials, secrets, query fields or adjacent local paths', async () => {
   for (const source of [
