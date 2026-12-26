@@ -9,6 +9,9 @@ if (!workspace || !/^(?:tsx|node)(?:\.cmd)?$/i.test(command ?? '')) {
   process.exit(2)
 }
 if (/^tsx/i.test(command)) {
+  if (process.platform === 'win32') {
+    args.unshift('--import', new URL('./windows-builder-paths.mjs', import.meta.url).href)
+  }
   args.unshift(fileURLToPath(import.meta.resolve('tsx/cli')))
 }
 
