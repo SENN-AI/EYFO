@@ -117,7 +117,6 @@ function Canvas({ initial, library, idea, switchTo }: Session & { switchTo(value
   const input = useRef<HTMLInputElement>(null);
   const choose = useRef<HTMLInputElement>(null);
   const preferences = useRef(Promise.resolve());
-  useEffect(() => { if (idea && input.current) input.current.value = idea; }, [idea]);
 
   useEffect(() => {
     const id = initial.project.projectId;
@@ -137,17 +136,20 @@ function Canvas({ initial, library, idea, switchTo }: Session & { switchTo(value
     return () => events.close();
   }, [initial]);
 
-  function commit(create: () => Promise<Edit> | Edit) {
+  function commit(create: () => Promise<Edit> | Edit, expected?: string) {
     setSaving(n => n + 1);
     setError('');
     queue.current = queue.current.then(async () => {
       const action = await create();
-      const response = await post('canvas', { ...scope, version: latest.current.board.updatedAt, action });
-      // The flow already shows this move and may be on the next drag.
-      // Update the rollback snapshot without pushing old positions into it.
+      const response = await post('canvas', { ...scope, version: expected ?? latest.current.board.updatedAt, action });
+      // Drag events already moved the view. A confirmed chat proposal has not.
       if (action.kind === 'move') {
         const { version } = await response.json();
         const positions = new Map(action.positions.map(item => [item.id, item.position]));
+        if (expected !== undefined) setNodes(rows => rows.map(node => {
+          const position = positions.get(node.id);
+          return position ? { ...node, position } : node;
+        }));
         const previous = latest.current;
         latest.current = { ...previous, board: { ...previous.board, updatedAt: version },
           blocks: previous.blocks.map(block => {
@@ -262,6 +264,12 @@ function Canvas({ initial, library, idea, switchTo }: Session & { switchTo(value
     preferences.current = save.catch(error => setError(operationError(error, '组合未保存')));
     return save;
   }
+  function inspectAssets() {
+    setRunning(true);
+    setError('');
+    setPanel('');
+    void inspect(scope, setText).catch(() => setError('素材检查中断')).finally(() => setRunning(false));
+  }
   function toggle(name: string) { setPanel(value => value === name ? '' : name); }
   function locate(id: string) {
     setNodes(rows => rows.map(n => ({ ...n, selected: n.id === id })));
@@ -306,7 +314,16 @@ function Canvas({ initial, library, idea, switchTo }: Session & { switchTo(value
         <button title="关闭当前画布" onClick={() => setHome(true)}><X size={14}/></button>
         <button title="新建画布" onClick={() => go('newSheet')}><Plus size={16}/></button>
       </header>
-      <GenerationPanel selected={selected} version={board.board.updatedAt} scope={scope} locked={locked}
+      <GenerationPanel idea={idea} hidden={home} center={() => flow.current?.screenToFlowPosition({
+        x: innerWidth / 2, y: innerHeight / 2,
+      })} edit={(action, version) => commit(() => action, version)}
+        work={action => {
+          if (action === 'templates') setPanel('模板与偏好');
+          if (action === 'inspect' && !running) inspectAssets();
+          if (action === 'export') void savePng('canvas');
+          if (action === 'newProject' || action === 'newSheet') go(action);
+        }}
+        selected={selected} version={board.board.updatedAt} scope={scope} locked={locked}
         nodes={nodes} pair={library.pair} remember={remember} mac={mac} onBusy={setBusy}
         roles={tags} tag={(id, role) => setTags({ ...tags, [id]: role })}
         remove={id => setNodes(rows => rows.map(n => n.id === id ? { ...n, selected: false } : n))}
@@ -345,12 +362,7 @@ function Canvas({ initial, library, idea, switchTo }: Session & { switchTo(value
         <header><b>{panel}</b><button title="关闭" onClick={() => setPanel('')}><X size={15}/></button></header>
         {panel === '快捷键' ? <Shortcuts mac={mac}/> : panel === '模板与偏好' ? <WorksDrawer scope={scope} reveal={bridge?.reveal}/> :
           <>
-            {panel === '本地资产' ? <button disabled={running || !board.assets.length} onClick={() => {
-              setRunning(true);
-              setError('');
-              setPanel('');
-              void inspect(scope, setText).catch(() => setError('素材检查中断')).finally(() => setRunning(false));
-            }}>检查素材</button> : <button disabled={!nodes.length || !!saving}
+            {panel === '本地资产' ? <button disabled={running || !board.assets.length} onClick={inspectAssets}>检查素材</button> : <button disabled={!nodes.length || !!saving}
               onClick={() => commit(() => ({ kind: 'contentLock', locked: !locked }))}>{locked ? '解锁全组' : '锁定全组'}</button>}
             {nodes.filter(n => panel === '图层' || n.data.thumbnail).map(n => <button key={n.id} onClick={() => locate(n.id)}>
               {n.data.thumbnail ? <img src={n.data.thumbnail} alt=""/> : <Type size={16}/>}{n.data.title}</button>)}
@@ -373,8 +385,8 @@ function Canvas({ initial, library, idea, switchTo }: Session & { switchTo(value
           <Background gap={22} size={1} color="#29292d" />
         </ReactFlow>
       </Editor.Provider>
-      {!nodes.length && <div className="eyes-empty"><ImagePlus size={28} strokeWidth={1.2}/>拖入或粘贴图片，开始创作
-        <small>{shortcutLabel('paste', mac)} 粘贴 · T 按钮添加文字</small></div>}
+      {!nodes.length && <div className="eyes-empty"><ImagePlus size={28} strokeWidth={1.2}/>输入创意生成图片，或拖入参考图
+        <small>{shortcutLabel('paste', mac)} 粘贴 · T 添加文字 · 也可以提问或调整画布</small></div>}
       <div className="eyes-view">
         <button title="选择" aria-pressed={!pan} onClick={() => setPan(false)}><MousePointer2 size={16}/></button>
         <button title="平移" aria-pressed={pan} onClick={() => setPan(true)}><Hand size={16}/></button>

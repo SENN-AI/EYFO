@@ -40,6 +40,7 @@ for (const scaleFactor of [1, 1.5]) {
     // Logical bounding rects measured with ego-browser on the built Desk. Feed
     // actual CSS insets into the layout contract, then exercise clipping failures.
     const css = await readFile('src/eyes/paper.css', 'utf8')
+    const generation = await readFile('src/eyes/generation.css', 'utf8')
     const panel = await readFile('src/eyes/GenerationPanel.tsx', 'utf8')
     assert.equal(panel.match(/className="eyes-compose"/g)?.length, 1)
     assert.equal(panel.match(/<input\b/g)?.length, 1)
@@ -53,10 +54,15 @@ for (const scaleFactor of [1, 1.5]) {
     const x = width - Math.max(Number(margin), width / 2 - Number(offset)) - w
     const y = height - px(dock[2], 'bottom') - 56
     const rect = (x, y, w, h) => [{ x, y, w, h, clipped: false }]
+    const imageWidth = px(generation.split('.eyes-compose > button.eyes-image {')[1].split('}')[0], 'width')
+    const sendWidth = px(generation.split('.eyes-image + button.eyes-primary {')[1].split('}')[0], 'width')
+    const sendX = x + w - 11 - sendWidth
+    const inputWidth = sendX - 14 - imageWidth - x - 92
+    assert.ok(inputWidth >= 300)
     const boxes = {
       picker: rect(width - px(rule('.eyes-work > .eyes-picker'), 'right') - 110, 52, 110, 34),
       export: rect(width - px(rule('.eyes-export'), 'right') - 79, 52, 79, 34),
-      composer: rect(x, y, w, 56), input: rect(x + 92, y + 19.75, w - 144, 16.5), submit: rect(x + w - 45, y + 11, 34, 34),
+      composer: rect(x, y, w, 56), input: rect(x + 92, y + 19.75, inputWidth, 16.5), submit: rect(sendX, y + 11, sendWidth, 34),
     }
     assert.ok(visibleControls(screen, boxes))
     assert.equal(visibleControls(screen, { ...boxes, composer: [...boxes.composer, ...boxes.composer] }), false)

@@ -35,6 +35,8 @@ export function operationError(error: unknown, fallback: string) {
   return error instanceof StorageFull || error instanceof PublicationPending ? error.message : fallback;
 }
 
+export const noWriter = '生图工具不可用，请检查本机 Codex 安装和登录，或点 T 添加本地文字。';
+
 export async function post(route: string, payload: object) {
   const response = await fetch('/api/eyes/' + route, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
@@ -43,6 +45,13 @@ export async function post(route: string, payload: object) {
     const code = (await response.json().catch(() => null))?.code;
     if (response.status === 507 && code === 'ENOSPC') throw new StorageFull();
     if (response.status === 503 && code === 'publication_pending') throw new PublicationPending();
+  }
+  if (!response.ok && route === 'generation' && response.status === 403) {
+    const code = (await response.json().catch(() => null))?.code;
+    if (code === 'unsupported') throw new Error('selection' in payload && Array.isArray(payload.selection) && !payload.selection.length
+      ? noWriter : '请在「理解 × 执行」检查工具登录和能力验证。');
+    if (code === 'locked') throw new Error('目标已锁定，请核对图层。');
+    if (code === 'approval_required' || code === 'stale_version') throw new Error('授权或版本已变化，请重新预览。');
   }
   if (!response.ok && route === 'works' && response.status === 403) {
     const code = (await response.json().catch(() => null))?.code;
@@ -75,3 +84,12 @@ export function inlineText(id: string, body?: string) {
     },
   };
 }
+
+export type WorkAction = 'templates' | 'export' | 'newSheet' | 'newProject' | 'inspect';
+export type Proposal =
+  | { kind: 'image' }
+  | { kind: 'answer'; message: string }
+  | { kind: 'choose'; message: string; choices: { id: string; label: string }[] }
+  | { kind: 'work'; action: WorkAction; message: string; label: string }
+  | { kind: 'edit'; action: Extract<import('./commands').Edit, { kind: 'move' | 'changeText' }>; message: string; label: string }
+  | { kind: 'adopt'; id: string; position: { x: number; y: number }; message: string; label: string };

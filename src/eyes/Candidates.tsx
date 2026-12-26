@@ -32,7 +32,7 @@ export function Candidates({ nodes, results, disabled, adopt }: {
   const sources = item ? nodes.filter(n => item.inputs.some(i => i.id === n.id)) : [];
   const y = sources[0]?.position.y ?? 64;
   const row = nodes.filter(n => n.position.y < y + 300 && n.position.y + (n.height ?? 224) > y - 28);
-  const x = Math.max(sources[0]?.position.x ?? 0, ...row.map(n => n.position.x + (n.width ?? 224))) + 64;
+  const x = Math.max(sources[0]?.position.x ?? 32, ...row.map(n => n.position.x + (n.width ?? 224))) + 64;
   useEffect(() => {
     if (!item || shown.current === item.id) return;
     shown.current = item.id;

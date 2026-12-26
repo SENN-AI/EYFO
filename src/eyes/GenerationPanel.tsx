@@ -1,20 +1,22 @@
 import { useEffect, useRef, useState, type PointerEvent, type RefObject } from 'react';
 import type { Node } from '@xyflow/react';
-import { ArrowUp, ImagePlus, X, Type } from 'lucide-react';
+import { ImagePlus, X, Type } from 'lucide-react';
 import { Candidates, type Result } from './Candidates';
 import { LayerPicker } from './LayerPicker';
 import { compositionGuard } from './input';
-import { choosePair, cropBox, operationError, post, roles, type Box, type Pair, type Role, type Options } from './workbench';
+import { choosePair, cropBox, operationError, post, roles, type Box, type Pair, type Role, type Options, type Proposal, type WorkAction, noWriter } from './workbench';
 import type { BoardSnapshot } from '../core/types';
 import './generation.css';
 
 type Image = { id: string; title: string; preview: string; width: number; height: number };
 type Preview = { step: 'read' | 'generate' | 'verify-image'; approval: string; reader: string; writer: string; requested: string;
-  review?: { recipient: string; model: string; prompt: string };
+  firstVerification?: boolean; review?: { recipient: string; model: string; prompt: string };
   model: string; prompt: string; inputs: { id: string; crop: Box }[] };
 type Sample = { name: string; bytes: string };
 type Props = {
   selected: Image[]; saving: boolean; version: string; scope: object; locked: boolean;
+  idea?: string; hidden: boolean; center(): { x: number; y: number } | undefined;
+  work(action: WorkAction): void; edit(action: Extract<Proposal, { kind: 'edit' }>['action'], version: string): void;
   nodes: Node[]; pair: Pair; remember(pair: Pair): Promise<void>; remove(id: string): void;
   input: RefObject<HTMLInputElement | null>; add(): void; note(text: string): void;
   roles: Record<string, Role>; tag(id: string, role: Role): void; mac: boolean;
@@ -69,23 +71,37 @@ export function GenerationPanel(props: Props) {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [preview, setPreview] = useState<Preview>();
+  const [proposal, setProposal] = useState<Exclude<Proposal, { kind: 'image' }>>();
+  const [collapsed, setCollapsed] = useState(false);
+  const [utterance, setUtterance] = useState('');
+  const [hasText, setHasText] = useState(!!props.idea);
   const current = props.selected.find(image => image.id === cropId);
   const selection = props.selected.map(({ id }) => ({ id, crop: crops[id], role: props.roles[id] ?? roles[2] }));
-  const binding = JSON.stringify([props.version, selection, pair]);
+  const selected = props.nodes.filter(n => n.selected).map(n => n.id);
+  const binding = JSON.stringify([props.version, selected, selection, props.hidden]);
   const revision = useRef(0);
   const view = useRef(0);
+  const confirming = useRef<Preview | undefined>(undefined);
   async function request(operation: string, payload: object = {}) {
     const response = await post('generation', { ...props.scope, operation, ...payload });
     return response.json();
   }
-  function discard(old = preview) {
-    if (!old) return;
+  function discard(old = preview ?? confirming.current) {
+    revision.current++;
     setPreview(undefined);
+    setProposal(undefined);
+    if (!old) return;
+    confirming.current = undefined;
     void request('decline', { approval: old.approval }).catch(() => setMessage('请重新预览并确认'));
   }
+  function clear() {
+    if (props.input.current) props.input.current.value = '';
+    setHasText(false);
+  }
   function close() {
-    revision.current++;
     discard();
+    setMessage('');
+    setUtterance('');
     setOpen(false);
   }
   async function refresh() {
@@ -97,7 +113,14 @@ export function GenerationPanel(props: Props) {
       ? candidate : { ...candidate, stale: true }));
     if (status.stage) setMessage(stages[status.stage]);
   }
-  useEffect(() => { revision.current++; discard(); }, [binding]);
+  useEffect(() => { discard(); }, [binding]);
+  useEffect(() => {
+    if (!props.idea) return;
+    // Defer until mount effects settle, including React's development remount.
+    let mounted = true;
+    queueMicrotask(() => { if (mounted) submit(); });
+    return () => { mounted = false; };
+  }, []);
   useEffect(() => {
     const load = () => { void refresh().catch(() => setMessage('候选读取失败')); };
     if (!busy) load();
@@ -107,17 +130,18 @@ export function GenerationPanel(props: Props) {
     }
   }, [busy, props.version]);
   async function act(work: () => Promise<void>) {
-    if (busy || loading) return;
+    if (busy || loading || props.saving) return;
     props.onBusy(true);
     setBusy(true);
+    setCollapsed(false);
     setMessage('');
     setPreview(undefined);
+    setProposal(undefined);
     try { await work(); } catch (error) { setMessage((error as Error).message); }
     finally { setBusy(false); props.onBusy(false); }
   }
   async function discover() {
     setLoading(true);
-    setMessage('');
     try {
       const found: Options = await request('tools');
       const recent = choosePair(found, pair);
@@ -127,39 +151,96 @@ export function GenerationPanel(props: Props) {
     } catch {
       setOptions({ reader: [], writer: [] });
       setPair({ reader: '', writer: '' });
-      setMessage('本机工具暂不可用，仍可添加文字与导出');
+      setMessage(noWriter);
     } finally { setLoading(false); }
   }
-  function plan(mode: string, chosen = pair) {
-    const text = mode === 'verify' ? '' : props.input.current!.value.trim();
-    if (!text && mode === 'compose') return setMessage('请在下方输入创意');
-    if (!chosen.reader || !chosen.writer) return setMessage('尚未配置双层组合，可直接添加本地文字');
+  async function plan(mode: 'compose' | 'verify' | 'verify-image', before: number, text = '', chosen = pair) {
+    const direct = mode === 'compose' && !selection.length;
+    if (!direct && !chosen.writer) return setMessage(noWriter);
+    if (!direct && !chosen.reader) return setMessage('请在「理解 × 执行」配置理解层，或移除参考图后直接生图。');
+    if (selection.length > 4 && mode === 'compose') return setMessage('最多选择 4 张参考图。');
+    if (!direct) await props.remember(chosen);
+    if (before !== revision.current) return;
+    const next = mode === 'verify-image'
+      ? await request('verify-image', { ...chosen, version: props.version })
+      : await request('preview', { selection, text, mode, ...(direct ? {} : chosen), version: props.version });
+    if (before !== revision.current) return discard(next);
+    setOpen(false);
+    setPreview(next);
+  }
+  function submit(target?: string, explicitImage = false) {
+    const text = props.input.current?.value.trim();
+    if (busy || loading || props.saving) return;
+    if (!text) {
+      props.input.current?.focus();
+      if (local) return;
+      setCollapsed(false);
+      return setMessage('输入想画的内容，例如「画一只赛博朋克猫」。');
+    }
+    discard();
+    if (local && !explicitImage) {
+      props.note(text);
+      clear();
+      setMessage('');
+      return;
+    }
+    setOpen(false);
+    setUtterance(text);
+    const before = revision.current;
     void act(async () => {
-      await props.remember(chosen);
-      const before = revision.current;
-      const next = mode === 'verify-image'
-        ? await request('verify-image', { ...chosen, version: props.version })
-        : await request('preview', { selection, text, mode, ...chosen, version: props.version });
-      if (before === revision.current) setPreview(next);
-      else { discard(next); setMessage('需求或选区已变更，请重新预览'); }
+      if (!explicitImage) {
+        const reply: Proposal = await request('chat', { text, selected, target, version: props.version, center: props.center() });
+        if (before !== revision.current) return;
+        if (reply.kind !== 'image') {
+          setProposal(reply);
+          if (reply.kind === 'answer') clear();
+          return;
+        }
+      }
+      // Direct preview probes only the writer. The two-layer picker probes both CLIs.
+      if (!selection.length) return plan('compose', before, text);
+      const chosen = await discover();
+      if (chosen && before === revision.current) await plan('compose', before, text, chosen);
     });
   }
-  async function submit() {
-    const text = props.input.current?.value.trim();
-    if (!text || busy || loading) return;
-    if (!local && selection.length) {
-      setOpen(true);
-      const chosen = options ? pair : await discover();
-      if (chosen?.reader && chosen.writer) return plan('compose', chosen);
-      setOpen(false);
+  function confirm(offer: Preview) {
+    confirming.current = offer;
+    const before = revision.current;
+    void act(async () => {
+      setMessage(stages[offer.step]);
+      try {
+        const result = await request('confirm', { approval: offer.approval });
+        if (before !== revision.current) {
+          if (result.approval) discard(result);
+          return setMessage('需求或选区已变更，请核对候选和提交状态。');
+        }
+        if (result.approval) { setMessage(''); setPreview(result); return; }
+        if (['verified', 'image_verified'].includes(result.status)) await discover();
+        setMessage(result.reason === 'codex_auth_binding_failed' ? '授权文件绑定失败，请检查登录与链接权限。未提交。' :
+          [stages[result.status], result.text].filter(Boolean).join(' · '));
+        if (['reviewed', 'unreviewed'].includes(result.status)) { clear(); setOpen(false); }
+      } finally { confirming.current = undefined; }
+    });
+  }
+  function accept(item: Extract<Proposal, { label: string }>) {
+    close();
+    if (item.kind === 'work') props.work(item.action);
+    else if (item.kind === 'edit') props.edit(item.action, props.version);
+    else {
+      void act(async () => {
+        props.onBoard(await request('adopt', { id: item.id, position: item.position, version: props.version }));
+        clear();
+      });
+      return;
     }
-    props.note(text);
-    props.input.current!.value = '';
+    clear();
   }
   const canRun = !!pair.reader && !!pair.writer && !loading && !busy && !props.saving;
+  const waiting = busy || loading || props.saving;
   return <>
     <button className="eyes-picker" aria-expanded={open} onClick={() => {
-      if (!open && !busy && !loading && !preview) void discover();
+      if (busy || loading) return;
+      if (!open) { close(); void discover(); }
       if (open) close(); else setOpen(true);
     }}>理解 × 执行 {open ? '▴' : '▾'}</button>
     {open && <section className="eyes-generation">
@@ -177,45 +258,11 @@ export function GenerationPanel(props: Props) {
           setCrops({ [ids[1]]: { left: 64, top: 64, width: 384, height: 384 } });
           setMessage('已选 A 与 B 局部，C 留在画布。请先验证读图。');
         })}>添加测试图</button>
-        <button disabled={!canRun || selection.length !== 2} onClick={() => plan('verify')}>验证读图</button>
+        <button disabled={!canRun || selection.length !== 2} onClick={() => void act(() => plan('verify', revision.current))}>验证读图</button>
         {options?.writer.some(tool => tool.id === pair.writer && tool.status === '待验证') &&
-          <button disabled={!canRun} onClick={() => plan('verify-image')}>验证生图</button>}
-        <button className="eyes-primary" disabled={!canRun || !selection.length || selection.length > 4}
-          onClick={() => plan('compose')}>预览需求</button>
-      </div>}
-      {preview && <div className="eyes-approval">
-        {preview.step === 'read' ? <>
-          <b>{preview.reader} · {preview.requested} · 读图 1 次</b>
-          {preview.inputs.map(({ id, crop }) => <p key={id}>{props.selected.find(i => i.id === id)?.title}
-            {' '}({crop.left}, {crop.top}) · {crop.width} × {crop.height}</p>)}
-        </> : preview.step === 'verify-image' ? <>
-          <b>{preview.writer} · {preview.model} · 验证生图 1 张</b>
-          <p>只发送下方固定测试文字，不发送选区，不回看，不自动采纳。</p>
-        </> : <>
-          <b>{preview.writer} · {preview.model} · 1:1 文生图 1 张</b>
-          <p>只递交下方文字。实际图片模型未知。</p>
-        </>}
-        <blockquote>{preview.prompt}</blockquote>
-        {preview.review && <>
-          <p>将成品与下方文字交给 {preview.review.recipient} · {preview.review.model} 回看 1 次。</p>
-          <blockquote>{preview.review.prompt}</blockquote>
-        </>}
-        <p>外部 CLI 将联网，费用未知，可能消耗额度。重复提交可能重复扣费。请勿使用敏感素材。</p>
-        <div className="eyes-row"><button onClick={() => discard()}>取消</button>
-          <button className="eyes-primary" disabled={busy || props.saving} onClick={() => void act(async () => {
-            setMessage(stages[preview.step]);
-            const before = revision.current;
-            const result = await request('confirm', { approval: preview.approval });
-            if (result.approval && before !== revision.current) {
-              discard(result);
-              return setMessage('需求或选区已变更，请重新预览');
-            }
-            if (result.approval) { setMessage(''); setPreview(result); return; }
-            if (['verified', 'image_verified'].includes(result.status)) await discover();
-            setMessage(result.reason === 'codex_auth_binding_failed' ? '授权文件绑定失败，请检查登录与链接权限。未提交。' :
-              [stages[result.status], result.text].filter(Boolean).join(' · '));
-            if (['reviewed', 'unreviewed'].includes(result.status)) setOpen(false);
-          })}>{preview.step === 'read' ? '确认发送选区' : preview.step === 'verify-image' ? '确认验证生图' : '确认生成并回看'}</button></div>
+          <button disabled={!canRun} onClick={() => void act(() => plan('verify-image', revision.current))}>验证生图</button>}
+        <button className="eyes-primary" disabled={waiting || !hasText || selection.length > 4}
+          onClick={() => submit(undefined, true)}>预览需求</button>
       </div>}
       <p role="status">{message || (busy ? '正在核对本机工具…' : '选中与框选仅在本机进行')}</p>
     </section>}
@@ -232,6 +279,53 @@ export function GenerationPanel(props: Props) {
       </section>
     </div>}
     <div className="eyes-compose">
+      {!open && (preview || proposal || message || busy) && <section className="eyes-chat" data-collapsed={collapsed}>
+        <header>
+          <button aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
+            {preview ? '确认请求' : 'EYFO'} {collapsed ? '▴' : '▾'}
+          </button>
+          {!busy && <button title="关闭对话" onClick={close}><X size={14}/></button>}
+        </header>
+        {!collapsed && <>
+          {utterance && !preview && <div className="eyes-question">{utterance}</div>}
+          {proposal && <div className="eyes-proposal">
+            <p>{proposal.message}</p>
+            {proposal.kind === 'choose' && <div className="eyes-row">
+              {proposal.choices.map(item => <button key={item.id} disabled={waiting}
+                onClick={() => submit(item.id)}>{item.label}</button>)}
+            </div>}
+            {'label' in proposal && <div className="eyes-row">
+              {proposal.kind === 'adopt' && <img width="48" height="48" alt="待采纳候选" src={'/api/eyes/candidate/' + proposal.id + '.png'}/>}
+              <button onClick={close}>取消</button>
+              <button className="eyes-primary" disabled={waiting} onClick={() => accept(proposal)}>{proposal.label}</button>
+            </div>}
+          </div>}
+          {preview && <div className="eyes-approval">
+            {preview.step === 'read' ? <>
+              <b>{preview.reader} · {preview.requested} · 读图 1 次</b>
+              {preview.inputs.map(({ id, crop }) => <p key={id}>{props.selected.find(i => i.id === id)?.title}
+                {' '}({crop.left}, {crop.top}) · {crop.width} × {crop.height}</p>)}
+            </> : preview.step === 'verify-image' ? <>
+              <b>{preview.writer} · {preview.model} · 验证生图 1 张</b>
+              <p>只发送下方固定测试文字，不发送选区，不回看，不自动采纳。</p>
+            </> : <>
+              <b>{preview.writer} · 请求 {preview.model} · 1:1 单张</b>
+              <p>只发送下方提示词，实际图片模型未知。{preview.firstVerification && '首次创作同步验证生图能力，无额外测试图。'}</p>
+            </>}
+            <blockquote>{preview.prompt}</blockquote>
+            {preview.review && <>
+              <p>将成品与下方文字交给 {preview.review.recipient} · {preview.review.model} 回看 1 次。</p>
+              <blockquote>{preview.review.prompt}</blockquote>
+            </>}
+            <p>将联网，费用和额度消耗未知。重复提交可能重复扣费，请勿发送敏感内容。</p>
+            <div className="eyes-row"><button onClick={close}>取消</button>
+              <button className="eyes-primary" disabled={waiting} onClick={() => confirm(preview)}>
+                {preview.step === 'read' ? '确认发送选区' : preview.step === 'verify-image' ? '确认验证生图' :
+                  preview.review ? '确认生成并回看' : '确认生成'}</button></div>
+          </div>}
+          {(message || busy) && <p role="status">{message || '正在核对本机信息…'}</p>}
+        </>}
+      </section>}
       {!!props.selected.length && <div className="eyes-chips">
         {props.selected.map(image => {
           const crop = crops[image.id];
@@ -249,15 +343,15 @@ export function GenerationPanel(props: Props) {
         })}
       </div>}
       <button title="添加图片" onClick={props.add}><ImagePlus size={18}/></button>
-      <button title="本地文字模式" aria-pressed={local} onClick={() => { setLocal(!local); props.input.current?.focus(); }}><Type size={17}/></button>
-      <input ref={props.input} maxLength={500} placeholder={local ? '输入文字，回车添加到画布…' : '说出你的创意…'}
+      <button title="本地文字模式" aria-pressed={local} onClick={() => { close(); setLocal(!local); props.input.current?.focus(); }}><Type size={17}/></button>
+      <input ref={props.input} defaultValue={props.idea} maxLength={500} placeholder={local ? '输入文字，回车添加到画布…' : '描述想画的图，或让 EYFO 调整画布…'}
         onCompositionStart={() => ime.current.start()} onCompositionEnd={e => ime.current.end(e.timeStamp)}
-        onChange={() => { revision.current++; discard(); }}
+        onChange={e => { setHasText(!!e.target.value.trim()); discard(); setMessage(''); setUtterance(''); }}
         onKeyDown={e => {
           if (ime.current.submit(e.nativeEvent)) { e.preventDefault(); void submit(); }
         }}/>
-      <button className="eyes-primary" disabled={busy || loading} title={local || !selection.length ? '添加文字' : '预览需求，离线时添加文字'}
-        onClick={() => void submit()}><ArrowUp size={18}/></button>
+      {!local && <button className="eyes-image" disabled={waiting} onClick={() => submit(undefined, true)}>AI 生图</button>}
+      <button className="eyes-primary" disabled={waiting} onClick={() => submit()}>{local ? '添加文字' : '发送'}</button>
     </div>
   </>;
 }

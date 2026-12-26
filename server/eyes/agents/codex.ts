@@ -96,7 +96,7 @@ async function turn(options: CodexOptions, run: Run, raster: boolean) {
       model, modelProvider: 'openai', cwd, ephemeral: true, sandbox: 'read-only',
       approvalPolicy: 'never', allowProviderModelFallback: false, isolatedDynamicTools: !raster,
       baseInstructions: raster
-        ? 'Call the native image_generation tool exactly once for one image. Never retry. No other tools or files.'
+        ? 'Call the native image_generation tool exactly once for one square 1:1 image. Never retry. No other tools or files.'
         : 'Analyze only supplied images and text. Reply with advice or prompt text only. No tools.',
     });
     const threadId = thread.thread?.id;

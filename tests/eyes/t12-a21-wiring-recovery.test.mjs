@@ -57,13 +57,18 @@ async function fixture(t) {
     const store = new AgentStore(root, [workspace])
     const cache = store.observe('execution', 'account')
     const profile = JSON.stringify(['execution', 'codex-image-generation', model])
-    cache.update({ raster: control.verified ? 'verified' : 'pending_verification' }, profile)
+    if (!control.persist) cache.update({ raster: control.verified ? 'verified' : 'pending_verification' }, profile)
     control.revoke = () => { store.observe('execution', null); store.observe('execution', 'account') }
     control.raster = () => cache.read(profile).raster
     return { store, approvalMs: control.approvalMs, billingTimeoutMs: control.billingTimeoutMs,
-      async close() {}, async adapters(id) {
-      const vision = store.observe(id, id)
-      vision.update({ vision: 'verified' }, JSON.stringify(['understanding', id,
+      async close() { control.closed?.() },
+      async writer() {
+        if (control.missing) throw Error(apiKey)
+        return (await this.adapters()).writer
+      },
+      async adapters(id) {
+      const vision = id && store.observe(id, id)
+      vision?.update({ vision: 'verified' }, JSON.stringify(['understanding', id,
         id === 'agy-understanding' ? 'gemini-4-neon' : model]))
       const status = 'pending_verification'
       const writer = { id: 'codex-image-generation', recipient: control.recipient, features: [], raster: 'native_tool',
@@ -85,6 +90,7 @@ async function fixture(t) {
             actualModel: 'unknown', savedPath, evidence: [] }
         } }
       control.writer = writer
+      if (!id) return { writer }
       return { writer, reader: { id, recipient: 'offline-vision-' + id, tool: { key: id, status, cache: vision, check: vision.read },
         async analyze(run) {
           run.submitted()
@@ -1911,5 +1917,235 @@ test('Works | only a published directory may use a minimal future header, legacy
   const response = await f.raw(works + '/' + work.id + '/preview.png' + query)
   assert.equal(response.status, 200)
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), await readFile(join(copy, versions.at(-1).preview.path)))
+  assert.deepEqual(f.calls, [])
+})
+
+const directPlan = async (f, text = '画一只赛博朋克猫') =>
+  ({ mode: 'compose', selection: [], text, version: await f.version() })
+const chat = async (f, text, fields = {}) => f.command('chat', { text, selected: [], version: await f.version(), ...fields })
+
+test('Direct | blank sheet, no reader, first approval verifies once, manual placement and pinned reopen', async t => {
+  const f = await fixture(t)
+  await f.edit({ kind: 'undo' })
+  f.persist = true
+  await f.restart()
+  const empty = await f.snapshot()
+  assert.deepEqual(empty.blocks, [])
+  const fields = await directPlan(f)
+  assert.equal((await chat(f, fields.text)).kind, 'image')
+  const offer = await f.command('preview', fields)
+  assert.equal(offer.step, 'generate')
+  assert.equal(offer.firstVerification, true)
+  assert.equal(offer.purpose, 'verify')
+  assert.equal(offer.writer, f.recipient)
+  assert.equal(offer.model, model)
+  assert.equal(offer.count, 1)
+  assert.equal(offer.cost, 'unknown')
+  assert.deepEqual(offer.inputs, [])
+  assert.equal(offer.prompt, fields.text)
+  assert.equal(f.raster(), undefined)
+  assert.deepEqual(f.calls, [])
+  const confirm = () => f.raw(generation, { operation: 'confirm', approval: offer.approval })
+  const double = await Promise.all([confirm(), confirm()])
+  assert.deepEqual(double.map(r => r.status).sort(), [200, 403])
+  assert.equal((await double.find(r => r.ok).json()).status, 'unreviewed')
+  assert.equal(f.raster(), 'verified')
+  assert.deepEqual(f.calls, ['verify'])
+  assert.equal(f.submitted.prompt, fields.text)
+  assert.deepEqual(f.submitted.images, [])
+  assert.equal(f.submitted.requestId, offer.requestId)
+  assert.equal(f.submitted.intentVersion, offer.intent)
+  assert.equal(f.submitted.executionVersion, offer.execution)
+  assert.equal(new BillingLedger(f.root, [f.workspace]).inspect(offer.requestId).status, 'completed')
+  await denied(confirm(), 'approval_required')
+  const { candidates: [candidate], adoptable } = await f.command('status')
+  assert.deepEqual(adoptable, [candidate.id])
+  assert.equal(candidate.reader, null)
+  assert.equal(candidate.stale, false)
+  assert.equal(candidate.adopted, false)
+  assert.equal(candidate.hash, digest(output))
+  assert.equal(candidate.intent, offer.intent)
+  assert.equal(candidate.execution, offer.execution)
+  const proposal = await chat(f, '把刚才那张放到画布左边')
+  assert.equal(proposal.kind, 'adopt')
+  assert.equal(proposal.id, candidate.id)
+  assert.match(proposal.label, /采纳并放到画布左边/)
+  assert.ok(proposal.position.x < 480 - 112)
+  assert.deepEqual(await f.snapshot(), empty)
+  const agent = f.issue(offer.requestId, 'cli')
+  const adoption = { operation: 'adopt', id: candidate.id, version: fields.version, position: proposal.position }
+  await denied(f.raw(generation, adoption, agent.token), 'forbidden')
+  await denied(f.raw(generation, { ...adoption, version: 'old' }), 'stale_version')
+  const adopted = await f.call(generation, adoption)
+  assert.equal(adopted.blocks.length, 1)
+  assert.equal(adopted.blocks[0].type, 'image')
+  assert.deepEqual(adopted.blocks[0].position, proposal.position)
+  assert.equal(adopted.board.selectedCandidateId, candidate.id)
+  assert.equal(adopted.board.selectedCandidateSha256, candidate.hash)
+  await f.restart()
+  assert.deepEqual(await f.snapshot(), adopted)
+  assert.deepEqual(f.calls, ['verify'])
+  const move = await chat(f, '把刚生成的往右移一点')
+  assert.equal(move.action.kind, 'move')
+  const [row] = move.action.positions
+  assert.equal(row.id, adopted.blocks[0].blockId)
+  assert.equal(row.position.x, proposal.position.x + 32)
+  await f.edit(move.action)
+  const second = await f.command('preview', await directPlan(f, 'A square poster'))
+  assert.equal(second.firstVerification, false)
+  assert.equal(second.purpose, 'create')
+  await f.confirm(second)
+  assert.deepEqual(f.calls, ['verify', 'create'])
+  assert.equal((await f.snapshot()).blocks.length, 1)
+  for (const name of await readdir(f.boardRoot)) {
+    if (name.endsWith('.json')) assert.ok(!(await readFile(join(f.boardRoot, name), 'utf8')).includes(fields.text))
+  }
+})
+
+test('Direct | missing or unsupported writer, invalid verify, replaced prompt, decline and stale version never submit', async t => {
+  const f = await fixture(t)
+  const plan = await directPlan(f)
+  const raw = fields => f.raw(generation, { operation: 'preview', ...plan, ...fields })
+  const spent = ({ approval }) => denied(f.raw(generation, { operation: 'confirm', approval }), 'approval_required')
+  f.missing = true
+  const error = await denied(raw(), 'unsupported')
+  assert.match(error.error, /Codex/)
+  assert.ok(!JSON.stringify(error).includes(apiKey))
+  f.missing = false
+  await denied(raw({ text: '  ' }), 'invalid_input')
+  await denied(raw({ mode: 'verify', reader: 'codex-vision' }), 'invalid_input')
+  await denied(raw({ firstDrawing: true }), 'invalid_input')
+  const first = await f.command('preview', plan)
+  const second = await f.command('preview', { ...plan, text: '修改后的提示词' })
+  await spent(first)
+  assert.equal((await f.command('decline', { approval: second.approval })).status, 'declined')
+  await spent(second)
+  const stale = await f.command('preview', plan)
+  await f.edit(note)
+  await denied(f.raw(generation, { operation: 'confirm', approval: stale.approval }), 'stale_version')
+  f.writer.tool.cache.update({ raster: 'unsupported' }, JSON.stringify(['execution', f.writer.id, model]))
+  await denied(raw({ version: await f.version() }), 'unsupported')
+  assert.deepEqual(f.calls, [])
+})
+
+for (const reason of ['decline', 'edit', 'expire', 'session', 'close']) {
+  test('Direct | ' + reason + ' during adapter startup closes the actual submission gate', async t => {
+    const f = await fixture(t)
+    if (reason === 'expire') f.approvalMs = 350
+    if (reason === 'session') await f.restart(false, 1000)
+    const gate = Promise.withResolvers()
+    const entered = Promise.withResolvers()
+    f.startup = { then(resolve) { entered.resolve(); gate.promise.then(resolve) } }
+    const offer = await f.command('preview', await directPlan(f))
+    const running = f.confirm(offer)
+    let stopped
+    try {
+      await entered.promise
+      if (reason === 'decline') await f.command('decline', { approval: offer.approval })
+      if (reason === 'edit') await f.edit(note)
+      if (reason === 'expire') await new Promise(resolve => setTimeout(resolve, 400))
+      if (reason === 'session') await new Promise(resolve => setTimeout(resolve, 1050))
+      if (reason === 'close') {
+        const closed = Promise.withResolvers()
+        f.closed = closed.resolve
+        stopped = f.stop()
+        await closed.promise
+      }
+    } finally { gate.resolve() }
+    assert.equal((await running).status, 'pre_submit_failed')
+    await stopped
+    if (reason === 'session' || reason === 'close') await f.restart()
+    assert.deepEqual(f.calls, [])
+    assert.deepEqual((await f.command('status')).candidates, [])
+  })
+}
+
+test('Chat | discussion, workbench, clarification, selected text, local edits and locks never call adapters', async t => {
+  const f = await fixture(t)
+  await f.edit(note)
+  const current = await f.edit({ ...note, text: '第二段' })
+  const ids = current.blocks.map(b => b.blockId)
+  const change = '把标题改成 海边的早晨'
+  const choice = await chat(f, change)
+  assert.equal(choice.kind, 'choose')
+  assert.deepEqual(choice.choices.map(c => c.id), ids.slice(1))
+  assert.equal((await chat(f, '把刚才那段文字改成新标题')).action.id, ids[2])
+  assert.equal((await chat(f, change, { selected: [ids[1]] })).action.id, ids[1])
+  const title = await chat(f, change, { target: ids[1] })
+  assert.deepEqual(title.action, { kind: 'changeText', id: ids[1], text: '海边的早晨' })
+  for (const text of ['这个构图怎么样', '还能怎么改', '现在有哪些锁/候选', '能不能画一只猫？']) {
+    assert.equal((await chat(f, text)).kind, 'answer')
+  }
+  for (const [text, action] of Object.entries({ 打开模板与偏好: 'templates', '导出当前画布 PNG': 'export',
+    新建画布: 'newSheet', 新建项目: 'newProject', 检查素材: 'inspect' })) assert.equal((await chat(f, text)).action, action)
+  assert.deepEqual(await f.snapshot(), current)
+  const next = await f.edit(title.action)
+  assert.equal(next.blocks[1].data.body, '海边的早晨')
+  assert.deepEqual(next.blocks.map(b => b.blockId), ids)
+  assert.equal((await chat(f, '往右移一点')).action.positions[0].id, ids[1])
+  const move = await chat(f, '把选中的放到画布中间', { selected: [ids[0]] })
+  assert.equal(move.action.positions[0].id, ids[0])
+  await f.edit({ kind: 'contentLock', locked: true })
+  assert.match((await chat(f, change)).message, /锁定/)
+  await denied(f.raw(canvas, { action: move.action, version: await f.version() }), 'locked')
+  assert.deepEqual(f.calls, [])
+})
+
+test('Direct | pending evidence requires valid PNG, no admission or replay on an invalid artifact', async t => {
+  const f = await fixture(t)
+  f.verified = false
+  f.output = await sharp(output).jpeg().toBuffer()
+  const offer = await f.command('preview', await directPlan(f))
+  assert.equal(offer.firstVerification, true)
+  assert.equal((await f.confirm(offer)).status, 'pending_verification')
+  assert.equal(f.raster(), 'pending_verification')
+  assert.deepEqual((await f.command('status')).adoptable, [])
+  assert.deepEqual((await f.command('status')).candidates, [])
+  await denied(f.raw(generation, { operation: 'confirm', approval: offer.approval }), 'approval_required')
+  assert.deepEqual(f.calls, ['verify'])
+})
+
+test('Direct | default adoption on a blank sheet creates one finite node and no synthetic sources', async t => {
+  const f = await fixture(t)
+  await f.edit({ kind: 'undo' })
+  const offer = await f.command('preview', await directPlan(f))
+  await f.confirm(offer)
+  const { adoptable: [id] } = await f.command('status')
+  const next = await f.command('adopt', { id, version: await f.version() })
+  assert.equal(next.blocks.length, 1)
+  assert.ok(Number.isFinite(next.blocks[0].position.x) && Number.isFinite(next.blocks[0].position.y))
+  assert.equal(next.board.selectedCandidateId, id)
+  await f.restart()
+  assert.deepEqual(await f.snapshot(), next)
+  assert.deepEqual(f.calls, ['create'])
+})
+
+test('Chat | one through four references retain read, proposal, create and review consent boundaries', async t => {
+  const f = await fixture(t)
+  for (let i = 1; i < 4; i++) await f.edit({ kind: 'duplicate', ids: [f.id] })
+  for (let count = 1; count <= 4; count++) {
+    const selection = (await f.snapshot()).blocks.slice(0, count).map(({ blockId }) => ({ id: blockId }))
+    assert.equal(selection.length, count)
+    assert.equal((await chat(f, '生成耳机海报', { selected: selection.map(item => item.id) })).kind, 'image')
+    const offer = await f.call(generation, await f.plan({ selection }))
+    assert.equal(offer.step, 'read')
+    assert.equal(offer.inputs.length, count)
+    const second = await f.confirm(offer)
+    assert.equal(second.step, 'generate')
+    assert.ok(second.review)
+    assert.deepEqual(f.calls.slice(-1), ['analyze'])
+    assert.equal((await f.confirm(second)).status, 'reviewed')
+    assert.deepEqual(f.calls.slice(-3), ['analyze', 'create', 'review'])
+  }
+  assert.equal(f.calls.length, 12)
+})
+
+test('Direct | a second project instance appending a revision revokes the preview before submission', async t => {
+  const f = await fixture(t)
+  const fields = await directPlan(f)
+  const offer = await f.command('preview', fields)
+  const other = await openProject(f.workspace)
+  await other.apply(fields.version, note, () => true)
+  await denied(f.raw(generation, { operation: 'confirm', approval: offer.approval }), 'stale_version')
   assert.deepEqual(f.calls, [])
 })

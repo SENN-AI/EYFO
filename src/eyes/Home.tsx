@@ -49,8 +49,8 @@ export function Home({ projects, active, board, go, add, onWorks }: {
           <button title="添加图片" onClick={add}><Plus size={18}/></button>
           <input ref={field} placeholder="说出你的创意…" maxLength={500}
             onCompositionStart={() => ime.current.start()} onCompositionEnd={e => ime.current.end(e.timeStamp)}
-            onKeyDown={e => { if (ime.current.submit(e.nativeEvent)) create(); }}/>
-          <button className="eyes-primary" title="带着创意开始" onClick={create}><ArrowUp size={18}/></button>
+            onKeyDown={e => { if (ime.current.submit(e.nativeEvent)) { e.preventDefault(); create(); } }}/>
+          <button className="eyes-primary" title="带着创意新建画布" onClick={create}><ArrowUp size={18}/></button>
         </div>
       </>}
       {page === '资产' ? <><h2>{active.name} · 当前画布资产</h2><div className="eyes-grid">

@@ -211,7 +211,9 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
             version: z.string(), action: canvasEdit }), command);
           checkEdit(await project.snapshot(), version, action, agent);
           const result = await project.apply(version, action, credential.active);
-          generation.sync(result);
+          generation.sync(result, action.kind === 'note' || action.kind === 'import' ? result.blocks.at(-1)?.blockId
+            : action.kind === 'changeText' ? action.id
+            : action.kind === 'move' && action.positions.length === 1 ? action.positions[0].id : undefined);
           return sendJson(res, action.kind === 'move' ? { version: result.board.updatedAt } : result);
         }
         if (url.pathname === '/api/eyes/inspect') {
