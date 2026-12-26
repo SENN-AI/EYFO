@@ -99,7 +99,7 @@ export class BillingLedger {
   // Live evidence is issued only by the adapter return path. Serialized
   // summaries and caller-supplied completion objects cannot mint admission.
   readonly #proofs = new Map<string, {
-    fingerprint: string; recovery: TamperRecovery; provider: Provider; successes: Map<string, string>;
+    fingerprint: string; recovery: TamperRecovery; provider: WeakRef<Provider>; successes: Map<string, string>;
   }>();
 
   constructor(userData: string, projects: readonly string[], timeoutMs = 120_000) {
@@ -110,6 +110,11 @@ export class BillingLedger {
     this.#checkRoot();
     rejectProject(this.#root, projects);
   }
+
+  // Drop live admission rights (including provider closures and decoded pixels).
+  // A late callback may still reconcile the durable receipt, never recreate proof.
+  release(requestId: string) { this.#proofs.delete(requestId); }
+  dispose() { this.#proofs.clear(); }
 
   #checkRoot() {
     if (!lstatSync(this.#root).isDirectory() || realpathSync(this.#root) !== this.#root) throw storage();
@@ -227,7 +232,7 @@ export class BillingLedger {
   async reconcile(requestId: string, provider: Pick<Provider, 'mode' | 'lookup' | 'recipient' | 'tool' | 'identity'>) {
     const state = this.#require(requestId);
     const proof = this.#proofs.get(requestId);
-    if (state.intent.providerHash !== providerKey(provider) || (proof && proof.provider !== provider)) throw conflict();
+    if (state.intent.providerHash !== providerKey(provider) || (proof && proof.provider.deref() !== provider)) throw conflict();
     if (state.intent.mode === 'external' || state.stage === 'pre_submit_failed' || state.stage === 'intent'
       || state.results.length === state.intent.slots.length) return view(state);
     const answer = await this.#wait(requestId, () => provider.lookup(requestId));
@@ -285,7 +290,7 @@ export class BillingLedger {
       return view(this.#append(requestId, { kind: 'pre_submit_failed' }).state);
     }
     this.#append(requestId, { kind: 'submitted' });
-    if (recovery) this.#proofs.set(requestId, { fingerprint, recovery, provider, successes: new Map() });
+    if (recovery) this.#proofs.set(requestId, { fingerprint, recovery, provider: new WeakRef(provider), successes: new Map() });
     const answer = await this.#wait(requestId, () => provider.submit(prepared));
     return answer ?? this.reconcile(requestId, provider);
   }
