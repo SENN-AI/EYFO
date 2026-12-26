@@ -36,3 +36,9 @@ Mac arm64，macOS 26.6.2，Node 24.24.0，Electron 45.8.2。CI 沿用仓库锁�
 | `npm run eyes:t06:test` | 4 项。使用真实文件对象、共享导入及编辑逻辑、组件静态渲染、HTTP 服务和磁盘回读。覆盖双平台按键与提示、IME、选区、两稿、未配置零调用、跨画布拒写、重开、导出与目录链接拒绝。浏览器手势另见上表。已接入两个 CI 作业。 |
 
 上游逐项运行 `npm run`，退出码均为 0。包括 `host-kit:test`、`workspace-shell-v0:test`、`execution-output-selection-v0:test`、`codex-app-server:test`、`artifact-v0:test`、`generation-task-workbench-v0:test`、`board-mutation-serialization:test`、`snapshot-safety:test`、`mcp:test`、`plugin:package:test` 和 `declarative-package-v0:test`。远端矩阵以本分支相同提交的 EYES CI 记录为准。
+
+## 远端复测与自检诊断
+
+- [首个工作台提交的 EYES CI](https://github.com/SENN-AI/EYFO/actions/runs/51982993741) 前两次未分配到 Mac arm64 运行器，第三次 Mac 通过。Windows 三次通过 T06、上游、A08 与包内服务矩阵，但 T25 应用在首次回执前退出 1。该提交的日志无法判断具体步骤。
+- 隔离自检增加失败阶段记录。仅显式自检且指定独立用户数据目录时，失败才独占写入固定阶段名，不写路径、请求、异常、账户或凭据。原成功回执、时限、轮换及流序号断言均保留。诊断版 Mac ASAR SHA-256 为 `39c191413bfb5ef6047f58c22a732eee08e1c5654be3e4e582460fcd6ade1862`，T02 与 T03 通过。另在临时目录预置冲突预览，实测退出 1、阶段 `image`、无成功回执且冲突文件保持原样。
+- 本机另跑 `eyes:t03:benchmark`。曾出现拖动失败、版本数比预期多 1、选择或回执等待失败，未能稳定复现。逐版核对的一轮通过，110 次拖动对应 110 次变更且只改动目标节点。直接运行原命令再次退出 0，冷启动中位数 992 ms，选择、缩放、拖动 P95 分别为 35.3、35.4、34.4 ms。未改基准断言。

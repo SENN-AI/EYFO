@@ -85,7 +85,9 @@ export async function launch(bundle, root, signal, expected, viaOpen = false, wi
     }
     report = await until(async function channels() {
       if (direct && (direct.exitCode !== null || direct.signalCode)) {
-        throw new Error('Self-check exited before receipt, code ' + direct.exitCode)
+        const stage = await readFile(join(cwd, 'image-check.json.failure'), 'utf8').catch(() => '')
+        throw new Error('Self-check exited before receipt, code ' + direct.exitCode
+          + ', stage ' + (/^[a-z-]{1,20}$/.test(stage) ? stage : 'unknown'))
       }
       try { return JSON.parse(await readFile(join(cwd, 'image-check.json'), 'utf8')) }
       catch (error) { if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error }
