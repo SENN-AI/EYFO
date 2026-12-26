@@ -1,3 +1,4 @@
+import { generationService, type Runtime } from './generation-service';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { publishExecutionEvent } from '../execution-events';
@@ -36,11 +37,12 @@ async function scopedCommand(req: IncomingMessage, limit: number) {
   return input?.projectId === projectId && input.boardId === boardId ? input : undefined;
 }
 
-export async function startAuthority(workspace: string, token: string, ttlMs?: number) {
+export async function startAuthority(workspace: string, token: string, ttlMs?: number, runtime?: (workspace: string) => Runtime) {
   if (workspace !== process.env.EYES_WORKSPACE_ROOT) {
     throw new Error('Invalid service configuration');
   }
   const project = await openProject(workspace);
+  const generation = generationService(workspace, project, runtime);
   // No plugin loading, external tools or model discovery during shell startup.
   const bootstrap = {
     snapshot: withSnapshotDigest({
@@ -69,9 +71,11 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
     }
     if (req.method === 'POST') {
       const canvas = url.pathname === '/api/eyes/canvas';
-      const command = await scopedCommand(req, canvas ? 25 * 1024 * 1024 : 1024);
+      const generating = url.pathname === '/api/eyes/generation';
+      const command = await scopedCommand(req, canvas ? 25 * 1024 * 1024 : generating ? 8192 : 1024);
       if (!command) return sendJson(res, { error: 'Forbidden' }, 403);
       if (!credential.active()) return sendJson(res, { error: 'Unauthorized' }, 401);
+      if (generating) return sendJson(res, await generation.handle(command, credential.active));
       if (canvas) {
         if (Object.keys(command).length !== 4 || typeof command.version !== 'string') throw new Error('invalid edit');
         const action = canvasEdit.parse(command.action);
@@ -118,6 +122,11 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
     if (url.pathname === '/api/eyes/candidates') return sendJson(res, await project.candidates());
     if (url.pathname.startsWith('/api/eyes/candidates/')) {
       const bytes = await project.candidateImage(url.pathname.slice('/api/eyes/candidates/'.length, -4));
+      res.setHeader('Content-Type', 'image/png');
+      return res.end(bytes);
+    }
+    if (url.pathname.startsWith('/api/eyes/candidate/')) {
+      const bytes = await generation.image(url.pathname.slice('/api/eyes/candidate/'.length, -4));
       res.setHeader('Content-Type', 'image/png');
       return res.end(bytes);
     }
@@ -177,7 +186,8 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
     submitCandidate: project.submitCandidate,
     port: address.port, expiresAt: session.expiresAt, rotate: session.rotate,
     close(done: () => void) {
-      server.close(done);
+      const stopped = generation.close();
+      server.close(() => { void stopped.then(done, done); });
       session.close();
       // Bound idle keep-alives and stalled/incomplete requests during quit.
       setTimeout(() => server.closeAllConnections(), 250).unref();

@@ -10,7 +10,8 @@ export type Capability = 'vision' | 'raster' | 'mask' | 'multiRef' | 'transparen
 export type Verification = 'pending_verification' | 'verified' | 'unsupported';
 export type Capabilities = Partial<Record<Capability, Verification>>;
 export type Status = 'pre_submit_failed' | 'submitted' | 'candidate_ready' | 'completed' | 'failed' | 'canceled' | 'pending_verification';
-export type Reason = 'authorized' | 'accepted' | 'not_authorized' | 'unsupported' | 'remote_unknown' | 'stopped' | 'probe_failed';
+export type AcpReason = 'acp_init' | 'acp_auth_required' | 'acp_session_new' | 'acp_model_select' | 'acp_prompt' | 'acp_role';
+export type Reason = AcpReason | 'authorized' | 'accepted' | 'not_authorized' | 'unsupported' | 'remote_unknown' | 'stopped' | 'probe_failed';
 
 function durable(file: string, data: string | Buffer, flags: number) {
   const fd = openSync(file, flags | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);

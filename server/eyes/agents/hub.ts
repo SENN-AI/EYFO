@@ -4,7 +4,7 @@ import { isAbsolute } from 'node:path';
 import { within } from '../../../desktop/platform/cli';
 import sharp from 'sharp';
 import type { Discovered } from './discovery';
-import { AgentStore, digest, type Capability, type Reason, type Status } from './store';
+import { AgentStore, digest, type AcpReason, type Capability, type Reason, type Status } from './store';
 
 export type Role = 'understanding' | 'execution';
 type Feature = Exclude<Capability, 'vision' | 'raster'>;
@@ -39,6 +39,11 @@ export interface Approval {
 // Explicit provider denial invalidates evidence even before turn submission.
 // Local setup failures and user cancellation do not prove capability loss.
 export class PreflightDenied extends Error {}
+
+// No provider exception message or protocol payload reaches a receipt.
+export class AcpFailure extends PreflightDenied {
+  constructor(readonly reason: AcpReason) { super(reason); }
+}
 
 export interface Run {
   readonly request: Readonly<Request>;
@@ -101,6 +106,10 @@ function prepare(raw: Request, adapter: Adapter) {
     recipient: adapter.recipient, count: 1 as const };
   const approval = Object.freeze({ ...scope, fingerprint: digest(JSON.stringify(scope)) });
   return { approval, request: Object.freeze({ ...request, images: Object.freeze(images) }) };
+}
+
+export function approvalFor(request: Request, adapter: Adapter) {
+  return prepare(request, adapter).approval;
 }
 
 async function decode(event: ImageEvent, run: Run, needed: Feature[], approval: Approval, submittedAt: number) {
@@ -263,6 +272,7 @@ export class AgentHub {
         return finish('candidate_ready', 'accepted', { candidate: { file, ...meta, event: digest(event.eventId) },
           actualModel: event.actualModel || 'unknown' });
       } catch (error) {
+        const diagnostic = error instanceof AcpFailure ? error.reason : undefined;
         const denied = !submitted && error instanceof PreflightDenied;
         const duplicate = !submitted && this.store.hasClaim(requestId);
         if (denied || (!duplicate && (purpose === 'verify' || (submitted && !signal.aborted)))) {
@@ -271,14 +281,15 @@ export class AgentHub {
             const invalidated = denied && writer ? ['raster', 'mask', 'multiRef', 'transparent'] : required;
             adapter.tool.cache.update(Object.fromEntries(invalidated.map(key => [key, 'pending_verification'])), profile);
           } catch {
-            return finish(submitted ? 'pending_verification' : 'pre_submit_failed', 'probe_failed');
+            return finish(submitted ? 'pending_verification' : 'pre_submit_failed', diagnostic ?? 'probe_failed');
           }
         }
         if (duplicate) return { status: 'pending_verification' };
         if (submitted && await adapter.lookup?.(requestId).catch(() => 'unknown') !== 'canceled') {
-          return finish('pending_verification', 'remote_unknown');
+          return finish('pending_verification', diagnostic ?? 'remote_unknown');
         }
-        return submitted || signal.aborted ? finish('canceled', 'stopped') : finish('pre_submit_failed', 'probe_failed');
+        return submitted || signal.aborted ? finish('canceled', 'stopped')
+          : finish('pre_submit_failed', diagnostic ?? 'probe_failed');
       }
     } finally {
       this.active.delete(requestId);

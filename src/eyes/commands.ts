@@ -10,6 +10,8 @@ export const edit = z.discriminatedUnion('kind', [
     id: z.string().max(80), position: point,
   })).min(1).max(500) }),
   z.strictObject({ kind: z.literal('duplicate'), ids }),
+  z.strictObject({ kind: z.literal('changeText'), id: z.string().max(80), text: z.string().trim().min(1).max(500) }),
+  z.strictObject({ kind: z.literal('contentLock'), locked: z.boolean() }),
   z.strictObject({ kind: z.literal('undo') }),
   z.strictObject({ kind: z.literal('redo') }),
 ]);
