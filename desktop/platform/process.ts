@@ -58,7 +58,7 @@ const watchdog = String.raw`
           const stat = lstatSync(part, {bigint: true});
           chain.push((part === executable
             ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs]
-            : [stat.dev, stat.ino, stat.uid, stat.mode]).join('-'));
+            : [stat.dev, stat.ino, stat.uid, stat.gid, stat.mode]).join('-'));
           if (dirname(part) === part) break;
         }
         if (chain.join('/') !== expectedFile) return reap();

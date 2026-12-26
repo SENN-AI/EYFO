@@ -36,6 +36,10 @@ export interface Approval {
   readonly fingerprint: string;
 }
 
+// Explicit provider denial invalidates evidence even before turn submission.
+// Local setup failures and user cancellation do not prove capability loss.
+export class PreflightDenied extends Error {}
+
 export interface Run {
   readonly request: Readonly<Request>;
   readonly signal: AbortSignal;
@@ -258,17 +262,19 @@ export class AgentHub {
         writer!.tool.cache.update({ raster: 'verified', ...Object.fromEntries(needed.map(key => [key, 'verified'])) }, profile);
         return finish('candidate_ready', 'accepted', { candidate: { file, ...meta, event: digest(event.eventId) },
           actualModel: event.actualModel || 'unknown' });
-      } catch {
-        if (!submitted && this.store.hasClaim(requestId)) return { status: 'pending_verification' };
-        if (purpose === 'verify' || (submitted && !signal.aborted)) {
+      } catch (error) {
+        const denied = !submitted && error instanceof PreflightDenied;
+        const duplicate = !submitted && this.store.hasClaim(requestId);
+        if (denied || (!duplicate && (purpose === 'verify' || (submitted && !signal.aborted)))) {
           // A stale run cannot invalidate a different login's evidence.
           try {
-            adapter.tool.cache.update({ [reader ? 'vision' : 'raster']: 'pending_verification',
-              ...Object.fromEntries(needed.map(key => [key, 'pending_verification'])) }, profile);
+            const invalidated = denied && writer ? ['raster', 'mask', 'multiRef', 'transparent'] : required;
+            adapter.tool.cache.update(Object.fromEntries(invalidated.map(key => [key, 'pending_verification'])), profile);
           } catch {
             return finish(submitted ? 'pending_verification' : 'pre_submit_failed', 'probe_failed');
           }
         }
+        if (duplicate) return { status: 'pending_verification' };
         if (submitted && await adapter.lookup?.(requestId).catch(() => 'unknown') !== 'canceled') {
           return finish('pending_verification', 'remote_unknown');
         }

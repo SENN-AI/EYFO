@@ -1,5 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, parse, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Launch, ProcessOwner } from './process';
@@ -22,26 +23,66 @@ export function rejectProject(file: string, roots: readonly string[]) {
   }
 }
 
-// Check every path component, including the system root. Explicit confirmation
-// selects a location, and never relaxes the ownership or mode checks.
-function fingerprint(file: string) {
-  if (!isAbsolute(file) || realpathSync(file) !== file) throw new Error('Non-canonical CLI');
+const appCodex = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
+const signatures = {
+  codex: { team: '2DC432GLL2', identifier: 'codex' },
+  agy: { team: 'EQHXZ8M8AV', identifier: 'cli' },
+};
+
+function verifySignature(name: CliName, executable: string) {
+  const { team, identifier } = signatures[name];
+  const requirement = 'anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+    + ' and certificate leaf[subject.OU] = "' + team + '" and identifier "' + identifier + '"';
+  execFileSync('/usr/bin/codesign', ['--verify', '--strict', '-R=' + requirement, executable], {
+    shell: false, stdio: 'ignore', timeout: 15000, env: { PATH: '/usr/bin:/bin' },
+  });
+}
+
+function directoryChain(start: string, bundledCodex: boolean) {
   const owner = BigInt(process.getuid!());
-  const directories = [];
-  for (let part = file; ; part = dirname(part)) {
+  const chain = [];
+  for (let part = start; ; part = dirname(part)) {
     const stat = lstatSync(part, { bigint: true });
-    if ((stat.uid !== 0n && stat.uid !== owner) || (stat.mode & 0o022n) !== 0n) throw new Error('Unsafe CLI');
-    if (part === file) {
-      if (!stat.isFile() || stat.nlink !== 1n) throw new Error('Unsafe CLI');
-      directories.push([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('-'));
-    } else {
-      if (!stat.isDirectory()) throw new Error('Unsafe CLI directory');
-      directories.push([stat.dev, stat.ino, stat.uid, stat.mode].join('-'));
-    }
+    // macOS admin is gid 80. Only this one ancestor of the fixed binary
+    // may be group writable, never a bundle descendant or the link parent.
+    const systemApplications = bundledCodex && part === '/Applications'
+      && stat.uid === 0n && stat.gid === 80n && (stat.mode & 0o7777n) === 0o775n;
+    if (!stat.isDirectory() || (stat.uid !== 0n && stat.uid !== owner)
+      || (!systemApplications && (stat.mode & 0o022n) !== 0n)) throw new Error('Unsafe CLI directory');
+    chain.push([stat.dev, stat.ino, stat.uid, stat.gid, stat.mode].join('-'));
     if (dirname(part) === part) break;
   }
+  return chain.join('/');
+}
+
+function fingerprint(file: string, name: CliName) {
+  if (!isAbsolute(file) || realpathSync(file) !== file) throw new Error('Non-canonical CLI');
+  const stat = lstatSync(file, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n || (stat.mode & 0o022n) !== 0n
+    || (stat.uid !== 0n && stat.uid !== BigInt(process.getuid!()))) throw new Error('Unsafe CLI');
   accessSync(file, constants.X_OK);
-  return directories.join('/');
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('-') + '/'
+    + directoryChain(dirname(file), name === 'codex' && file === appCodex);
+}
+
+function inspect(entry: string, name: CliName, roots: readonly string[]) {
+  rejectProject(entry, roots);
+  const stat = lstatSync(entry, { bigint: true });
+  let executable = entry;
+  let link = '';
+  if (stat.isSymbolicLink()) {
+    const parent = dirname(entry);
+    const uid = BigInt(process.getuid!());
+    if (name !== 'codex' || entry !== join(homedir(), '.local', 'bin', 'codex')
+      || stat.uid !== uid || lstatSync(parent, { bigint: true }).uid !== uid
+      || realpathSync(parent) !== parent || readlinkSync(entry) !== appCodex
+      || realpathSync(entry) !== appCodex) throw new Error('Untrusted CLI link');
+    link = [stat.dev, stat.ino, stat.ctimeNs, directoryChain(parent, false)].join('/');
+    executable = appCodex;
+    rejectProject(executable, roots);
+  }
+  const stamp = fingerprint(executable, name);
+  return { executable, stamp, identity: createHash('sha256').update(JSON.stringify([executable, stamp, link])).digest('hex') };
 }
 
 export interface CliEntry {
@@ -52,8 +93,6 @@ export interface CliEntry {
   assertCurrent(): void;
   start(owner: ProcessOwner, id: string, launch: Omit<Launch, 'executable'>): ReturnType<ProcessOwner['start']>;
 }
-
-const appCodex = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
 
 export const macCliResolver: CliResolver = {
   resolve(name, projectRoots, confirmedPath) {
@@ -66,19 +105,20 @@ export const macCliResolver: CliResolver = {
     ];
     for (const entry of entries) {
       try {
-        rejectProject(entry, roots);
-        // Never follow a link into an arbitrary sibling, package prefix or project.
-        const executable = entry;
-        const stamp = fingerprint(executable);
-        const identity = createHash('sha256').update(executable + stamp).digest('hex');
+        const { executable, stamp, identity } = inspect(entry, name, roots);
         const assertCurrent = () => {
-          rejectProject(executable, roots);
-          if (fingerprint(executable) !== stamp) throw new Error('CLI changed');
+          if (inspect(entry, name, roots).identity !== identity) throw new Error('CLI changed');
         };
+        const verify = () => {
+          verifySignature(name, executable);
+          assertCurrent();
+        };
+        verify();
         return Object.freeze({
           name, executable, identity, probeCwd: parse(executable).root, assertCurrent,
           start(owner: ProcessOwner, id: string, launch: Omit<Launch, 'executable'>) {
             assertCurrent();
+            verify();
             return owner.start(id, { ...launch, executable, expectedFile: stamp });
           },
         });

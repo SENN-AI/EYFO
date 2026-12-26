@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { codexLogin } from '../../../desktop/platform/cli';
 import type { ManagedTask, ProcessOwner } from '../../../desktop/platform/process';
 import type { Discovered } from './discovery';
-import type { ExecutionAdapter, ImageEvent, Run, UnderstandingAdapter } from './hub';
+import { PreflightDenied, type ExecutionAdapter, type ImageEvent, type Run, type UnderstandingAdapter } from './hub';
 import { digest } from './store';
 
 // Only this trusted protocol adapter interprets provider messages. Agent text
@@ -22,7 +22,8 @@ function rpc(task: ManagedTask) {
     const { value, done } = await lines.next();
     if (done || value.length > 48 * 1024 * 1024) throw new Error('Invalid server response');
     const message = JSON.parse(value);
-    if (message.error || message.method === 'error' || (message.method && message.id != null)) throw new Error('Unexpected server request');
+    if (message.error || message.method === 'error') throw new PreflightDenied('Provider rejected request');
+    if (message.method && message.id != null) throw new Error('Unexpected server request');
     // Check at ingress, even when turn/start has not replied yet.
     if (message.method === 'item/started' && message.params?.item?.type === 'imageGeneration') {
       if (generationStarted) throw new Error('Duplicate generation');
@@ -57,7 +58,7 @@ async function turn(options: CodexOptions, run: Run, raster: boolean) {
   const { request, signal } = run;
   const { requestId, model } = request;
   const login = codexLogin();
-  if (!login || digest(login.account) !== tool.accountHash || tool.entry.name !== 'codex') throw new Error('No Codex login');
+  if (!login || digest(login.account) !== tool.accountHash || tool.entry.name !== 'codex') throw new PreflightDenied('No Codex login');
   tool.check();
   // Do not inherit project configuration, hooks, MCP servers, personal
   // instructions, shell environment or private sessions. No credential copy.
@@ -82,11 +83,11 @@ async function turn(options: CodexOptions, run: Run, raster: boolean) {
     });
     client.send('initialized', {});
     const { account } = await client.request('account/read', { refreshToken: false });
-    if (account?.type !== 'chatgpt' || account.planType !== plan) throw new Error('Account mismatch');
+    if (account?.type !== 'chatgpt' || account.planType !== plan) throw new PreflightDenied('Account mismatch');
     onStage?.('account');
     if (raster) {
       const capabilities = await client.request('modelProvider/capabilities/read', {});
-      if (capabilities.imageGeneration !== true) throw new Error('Native tool unavailable');
+      if (capabilities.imageGeneration !== true) throw new PreflightDenied('Native tool unavailable');
       onStage?.('capability');
     }
     const thread = await client.request('thread/start', {
@@ -97,11 +98,11 @@ async function turn(options: CodexOptions, run: Run, raster: boolean) {
         : 'Analyze only supplied images and text. Reply with advice or prompt text only. No tools.',
     });
     const threadId = thread.thread?.id;
-    if (!threadId || thread.model !== model || thread.modelProvider !== 'openai') throw new Error('Unexpected model');
+    if (!threadId || thread.model !== model || thread.modelProvider !== 'openai') throw new PreflightDenied('Unexpected model');
     onStage?.('thread');
     const input = [{ type: 'text', text: request.prompt },
       ...request.images.map(image => ({ type: 'image', url: 'data:image/png;base64,' + Buffer.from(image.bytes).toString('base64') }))];
-    if (codexLogin()?.account !== login.account) throw new Error('Account changed');
+    if (codexLogin()?.account !== login.account) throw new PreflightDenied('Account changed');
     run.submitted();
     const result = await client.request('turn/start', { threadId, input, model });
     const turnId = result.turn?.id;

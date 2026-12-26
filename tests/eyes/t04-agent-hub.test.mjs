@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
-import { execFileSync, fork } from 'node:child_process'
+import { fork } from 'node:child_process'
 import { once } from 'node:events'
+import { lstatSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { chmod, cp, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -10,6 +11,32 @@ import sharp from 'sharp'
 import { AgentHub, AgentStore, discover, discoverCodex, codexAdapters } from '../../server/eyes/agents/index.ts'
 import { codexLogin, macCliResolver, versionOf } from '../../desktop/platform/cli.ts'
 import { MacProcessOwner } from '../../desktop/platform/process.ts'
+
+// Only protocol fixtures opt in to launching these unsigned test scripts.
+// Real discovery and all trust tests use the production resolver directly.
+function fixtureResolver(file) {
+  return { resolve(name, _projects, path) {
+    if (path !== file) throw new Error('Unexpected fixture')
+    const info = lstatSync(file, { throwIfNoEntry: false, bigint: true })
+    if (!info?.isFile()) return
+    const identity = [info.dev, info.ino, info.ctimeNs].join('-')
+    const assertCurrent = () => {
+      const stat = lstatSync(file, { bigint: true })
+      if ([stat.dev, stat.ino, stat.ctimeNs].join('-') !== identity) throw new Error('Fixture changed')
+    }
+    return { name, executable: file, identity, assertCurrent, probeCwd: '/',
+      start(owner, id, launch) {
+        assertCurrent()
+        return owner.start(id, { ...launch, executable: file })
+      } }
+  } }
+}
+
+async function copySignedCodex(root) {
+  const bundle = join(root, 'CodexCLI.app')
+  await cp('/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app', bundle, { recursive: true })
+  return { bundle, signed: join(bundle, 'Contents/MacOS/codex') }
+}
 
 async function workspace(t) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'eyes-t04-cli-')))
@@ -28,7 +55,7 @@ async function workspace(t) {
   t.after(async () => { await owner.close(); await rm(root, { recursive: true, force: true }) })
   const store = new AgentStore(userData, [project])
   const user = { machine: 'mac-a', account: 'one', login: 'present' }
-  const options = { owner, projects: [project], name: 'codex', confirmedPath: file, identity: () => user }
+  const options = { owner, resolver: fixtureResolver(file), projects: [project], name: 'codex', confirmedPath: file, identity: () => user }
   const install = async (version = '1.2.3') => {
     await writeFile(file, '#!' + process.execPath + '\n' +
       "if(process.argv[2]!=='--version') process.exit(1);console.log(" + JSON.stringify(version) + ")")
@@ -49,28 +76,22 @@ test('A05 real local tools, exact resolved executable for probe and launch, no t
   const w = await workspace(t)
   for (const name of ['agy', 'codex']) {
     const installed = join(homedir(), '.local', 'bin', name)
-    let expected = await realpath(installed)
-    let confirmedPath
-    if (name === 'codex' && expected.startsWith('/Applications/') && ((await lstat('/Applications')).mode & 0o022)) {
-      // Never execute through a group-writable ancestor. Verify a complete
-      // signed local fixture in an isolated private tree, without changing the Mac.
-      assert.equal(macCliResolver.resolve(name, [w.project], installed), undefined)
-      assert.equal(macCliResolver.resolve(name, [w.project], expected), undefined)
-      const bundle = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app'
-      assert.equal(expected, join(bundle, 'Contents/MacOS/codex'))
-      const copy = join(w.root, 'CodexCLI.app')
-      await cp(bundle, copy, { recursive: true })
-      execFileSync('/usr/bin/codesign', ['--verify', '--strict',
-        '-R=anchor apple generic and identifier "codex" and certificate leaf[subject.OU] = "2DC432GLL2"', copy])
-      expected = confirmedPath = join(copy, 'Contents/MacOS/codex')
-      t.diagnostic('group-writable app directory rejected, signed Codex fixture verified')
+    const expected = await realpath(installed)
+    let linked
+    if (name === 'codex') {
+      assert.ok((await lstat(installed)).isSymbolicLink())
+      assert.equal(expected, '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex')
+      linked = macCliResolver.resolve(name, [w.project], installed)
+      assert.equal(linked?.executable, expected)
+      assert.equal(macCliResolver.resolve(name, [w.project], expected)?.executable, expected)
     }
-    const options = { ...w.options, name, confirmedPath,
+    const options = { ...w.options, resolver: macCliResolver, name, confirmedPath: undefined,
       identity: () => ({ machine: 'local', account: '', login: 'unknown' }) }
     w.launches.length = 0
     const info = await discover(w.store, options)
     assert.equal(info.status, 'pending_verification')
     assert.equal(info.entry.executable, expected)
+    if (linked) assert.equal(info.entry.identity, linked.identity)
     assert.equal(await versionOf(info.entry, w.owner), info.version)
     const argv = name === 'codex' ? ['app-server', '--help'] : ['--help']
     const task = info.entry.start(w.owner, 'help', { argv, cwd: w.root, timeoutMs: 5000 })
@@ -84,7 +105,7 @@ test('A05 real local tools, exact resolved executable for probe and launch, no t
 
 test('A05 missing, project aliases, hardlinks, PATH spoof and replacement', async t => {
   const w = await workspace(t)
-  assert.equal((await w.probe()).status, 'not_installed')
+  assert.equal((await discover(w.store, { ...w.options, resolver: macCliResolver })).status, 'not_installed')
   const fake = join(w.project, 'codex')
   await writeFile(fake, '#!/bin/sh\nexit 99', { mode: 0o700 })
   const resolve = path => macCliResolver.resolve('codex', [w.project], path)
@@ -101,10 +122,11 @@ test('A05 missing, project aliases, hardlinks, PATH spoof and replacement', asyn
   } finally { process.env.PATH = old }
   assert.throws(() => new AgentStore(w.project, [w.project]))
   await rm(w.file)
-  await w.install()
-  const found = await w.probe()
-  await w.install('2.0.0')
-  await assert.rejects(versionOf(found.entry, w.owner), /changed/)
+  const { signed } = await copySignedCodex(w.root)
+  const found = resolve(signed)
+  assert.ok(found)
+  await writeFile(signed, 'replaced')
+  await assert.rejects(versionOf(found, w.owner), /changed/)
 })
 
 test('A05 verified capabilities survive restart only for the same identity and successful discovery', async t => {
@@ -355,20 +377,20 @@ test('A05 changes during approval abort dispatch and stale results cannot restor
 
 test('A05 rejects writable ancestors and files, redirected folders and aliases outside exact install locations', async t => {
   const w = await workspace(t)
-  await w.install()
+  const { signed } = await copySignedCodex(w.root)
   const resolve = path => macCliResolver.resolve('codex', [w.project], path)
-  const first = resolve(w.file)
+  const first = resolve(signed)
   assert.ok(first)
   await chmod(w.root, 0o770)
-  assert.equal(resolve(w.file), undefined)
+  assert.equal(resolve(signed), undefined)
   await assert.rejects(versionOf(first, w.owner))
   await chmod(w.root, 0o700)
-  await chmod(w.file, 0o720)
-  assert.equal(resolve(w.file), undefined)
-  await chmod(w.file, 0o700)
+  await chmod(signed, 0o720)
+  assert.equal(resolve(signed), undefined)
+  await chmod(signed, 0o700)
   const alias = join(w.root, 'alias')
   await symlink(w.root, alias)
-  assert.equal(resolve(join(alias, 'codex')), undefined)
+  assert.equal(resolve(join(alias, 'CodexCLI.app/Contents/MacOS/codex')), undefined)
   const previous = process.env.HOME
   process.env.HOME = w.root
   t.after(() => { process.env.HOME = previous })
@@ -519,4 +541,105 @@ test('A05 two authorities racing the same request can only cross submission once
   assert.equal((await create().run(input)).status, 'pending_verification')
   assert.equal(sent, 1)
   assert.equal(ready, 2)
+})
+
+test('A05 unsigned or incorrectly signed Codex, writable ancestor and untrusted link are rejected', async t => {
+  const w = await workspace(t)
+  const resolve = path => macCliResolver.resolve('codex', [w.project], path)
+  await w.install()
+  assert.equal(resolve(w.file), undefined)
+  assert.equal(resolve(await realpath(process.execPath)), undefined)
+  assert.equal(resolve(await realpath(join(homedir(), '.local/bin/agy'))), undefined)
+  const installed = await realpath(join(homedir(), '.local/bin/codex'))
+  const other = join(w.root, 'other')
+  await symlink(installed, other)
+  assert.equal(resolve(other), undefined)
+  assert.equal(macCliResolver.resolve('codex', [join(homedir(), '.local')], join(homedir(), '.local/bin/codex')), undefined)
+  assert.equal(macCliResolver.resolve('codex', ['/Applications/ChatGPT.app'], installed), undefined)
+  const previous = process.env.HOME
+  process.env.HOME = w.root
+  t.after(() => { process.env.HOME = previous })
+  const bin = join(w.root, '.local/bin')
+  const alias = join(bin, 'codex')
+  await mkdir(bin, { recursive: true })
+  await symlink(installed, alias)
+  const linked = resolve(alias)
+  assert.equal(linked?.executable, installed)
+  await chmod(bin, 0o775)
+  assert.equal(resolve(alias), undefined)
+  await assert.rejects(versionOf(linked, w.owner))
+  await chmod(bin, 0o700)
+  await rm(alias)
+  await symlink(w.file, alias)
+  assert.equal(resolve(alias), undefined)
+  await assert.rejects(versionOf(linked, w.owner))
+  const { signed, bundle } = await copySignedCodex(w.root)
+  const trusted = resolve(signed)
+  assert.ok(trusted)
+  await chmod(w.root, 0o775)
+  assert.equal(resolve(signed), undefined)
+  await assert.rejects(versionOf(trusted, w.owner))
+  await chmod(w.root, 0o700)
+  // Modify a sealed resource without changing executable identity.
+  const info = join(bundle, 'Contents/Info.plist')
+  await writeFile(info, 'broken signature')
+  assert.equal(resolve(signed), undefined)
+  await assert.rejects(versionOf(trusted, w.owner))
+})
+
+test('A05 ordinary create preflight revokes persisted verification without consuming the request', async t => {
+  const w = await workspace(t)
+  const previous = process.env.HOME
+  process.env.HOME = w.root
+  t.after(() => { process.env.HOME = previous })
+  await mkdir(join(w.root, '.codex'))
+  await writeFile(join(w.root, '.codex', 'auth.json'), JSON.stringify({
+    auth_mode: 'chatgpt', tokens: { account_id: 'fixture', access_token: 'fixture' },
+  }))
+  await writeFile(w.file, '#!' + process.execPath + '\n' + `
+    if (process.argv[2] === '--version') { console.log('1.0.0'); process.exit() }
+    const fs = require('node:fs')
+    const mode = fs.readFileSync(process.argv[1] + '.mode', 'utf8')
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      const {method,id,params} = JSON.parse(line)
+      if (!id) return
+      const ok = result => console.log(JSON.stringify({id,result}))
+      if (method === 'initialize') return ok({})
+      if (method === 'account/read') return ok({account:mode === 'account' ? null : {type:'chatgpt',planType:'fixture'}})
+      if (method === 'modelProvider/capabilities/read') return ok({imageGeneration:mode !== 'capability'})
+      if (method === 'thread/start' && mode === 'rpc') return console.log(JSON.stringify({id,error:{code:-32602}}))
+      if (method === 'thread/start') return ok({thread:{id:'t'},model:mode==='model'?'other':params.model,modelProvider:'openai'})
+      if (method === 'turn/start') fs.appendFileSync(process.argv[1]+'.turns','1')
+      process.exit(1)
+    })
+  `, { mode: 0o700 })
+  for (const mode of ['capability', 'account', 'model', 'rpc']) {
+    const input = request({ purpose: 'create' })
+    const profile = JSON.stringify([input.role, input.adapter, input.model])
+    const tool = await discoverCodex(w.store, { ...w.options, machine: () => 'fixture-machine' })
+    assert.ok(tool.cache, mode)
+    const other = JSON.stringify(['understanding', 'codex-vision', input.model])
+    tool.cache.update({ vision: 'verified' }, other)
+    tool.cache.update({ raster: 'verified' }, profile)
+    const hub = new AgentHub(w.store, authorize)
+    hub.registerExecution(codexAdapters({ tool, owner: w.owner, plan: 'fixture' }).execution)
+    await writeFile(w.file + '.mode', mode)
+    assert.equal((await hub.run(input)).status, 'pre_submit_failed')
+    assert.equal(w.store.hasClaim(input.requestId), false)
+    const reopened = new AgentStore(w.userData, [w.project])
+    const again = await discoverCodex(reopened, { ...w.options, machine: () => 'fixture-machine' })
+    assert.equal(again.check(profile).raster, 'pending_verification', mode)
+    assert.equal(again.check(other).vision, 'verified')
+    assert.equal((await hub.run(input)).reason, 'pending_verification')
+    assert.equal(w.store.hasClaim(input.requestId), false)
+    await assert.rejects(lstat(w.file + '.turns'), { code: 'ENOENT' })
+    // Simulate a fresh verification, then lose the response after submission.
+    again.cache.update({ raster: 'verified' }, profile)
+    await writeFile(w.file + '.mode', 'ok')
+    assert.equal((await hub.run(input)).status, 'pending_verification')
+    assert.equal(reopened.hasClaim(input.requestId), true)
+    assert.equal((await hub.run(input)).status, 'pending_verification')
+    assert.equal(await readFile(w.file + '.turns', 'utf8'), '1')
+    await rm(w.file + '.turns')
+  }
 })
