@@ -21,13 +21,13 @@
 
 | 顺序 | Issue | 任务 | Blocked by | 状态 |
 | --- | --- | --- | --- | --- |
-| 09 | [#10](https://github.com/SENN-AI/EYFO/issues/10) | [M1][T06] 打造极简工作台单入口与双端原生操作语义 | #7 | ready-for-agent |
-| 10 | [#11](https://github.com/SENN-AI/EYFO/issues/11) | [M1][T07] 实现双层独立版本冻结、单层切换与跨层续接 | #10 | ready-for-agent |
-| 11 | [#12](https://github.com/SENN-AI/EYFO/issues/12) | [M1][T08] 补齐统一写入权限校验、外发收费核权、并发锁与异常恢复 | #11 | ready-for-agent |
-| 12 | [#13](https://github.com/SENN-AI/EYFO/issues/13) | [M1][T09] 实现参考图结构拆解、通用模板保存与中文隔离的显式偏好 | #12 | ready-for-agent |
+| 09 | [#10](https://github.com/SENN-AI/EYFO/issues/10) | [M1][T06] 打造极简工作台单入口与双端原生操作语义 | #7 | done (`b79137c`) |
+| 10 | [#11](https://github.com/SENN-AI/EYFO/issues/11) | [M1][T07] 实现双层独立版本冻结、单层切换与跨层续接 | #10 | done (`f9325ad`) |
+| 11 | [#12](https://github.com/SENN-AI/EYFO/issues/12) | [M1][T08] 补齐统一写入权限校验、外发收费核权、并发锁与异常恢复 | #11 | in-progress (core `24511d4` reviewed; wiring next) |
+| 12 | [#13](https://github.com/SENN-AI/EYFO/issues/13) | [M1][T09] 实现参考图结构拆解、通用模板保存与中文隔离的显式偏好 | #12 | done (`815277b`) |
 | 13 | [#14](https://github.com/SENN-AI/EYFO/issues/14) | [M1][T10] 交付分层可改字产品海报路径与统一 design.json 合成导出 | #13 | ready-for-agent |
 | 14 | [#15](https://github.com/SENN-AI/EYFO/issues/15) | [M1][T11] 复用母模板交付 4/6 槽动态重排纯 SVG 信息图与偏好开关对照 | #14 | ready-for-agent |
 | 15 | [#16](https://github.com/SENN-AI/EYFO/issues/16) | [M1][T12] 完成 Mac M1 内测版全量回归、异常恢复、性能终验与单端签收 | #14, #15 | ready-for-agent |
 | 16 | [#17](https://github.com/SENN-AI/EYFO/issues/17) | [M1][T27] 完成 Windows 11 真机交互、HiDPI 缩放与本机独立真生图验收 | #12, #9 | ready-for-agent |
-| 17 | [#18](https://github.com/SENN-AI/EYFO/issues/18) | [M1][T28] 实现跨平台项目双向接力、路径安全、字体一致与文件占用恢复 | #15, #8 | ready-for-agent |
+| 17 | [#18](https://github.com/SENN-AI/EYFO/issues/18) | [M1][T28] 实现跨平台项目双向接力、路径安全、字体一致与文件占用恢复 | #15, #8 | in-progress (engine `6ac8ef9` reviewed; round-trip next) |
 | 18 | [#19](https://github.com/SENN-AI/EYFO/issues/19) | [M1][T29] 完成同一候选提交双端全量回归、支持矩阵与 M1 双端首版签收 | #16, #17, #18 | ready-for-agent |

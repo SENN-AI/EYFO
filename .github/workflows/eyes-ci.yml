@@ -2,7 +2,7 @@ name: EYES CI
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
   merge_group:
 
@@ -79,6 +79,11 @@ jobs:
           fi
       - run: npm run typecheck
       - run: npm run build
+      - run: npm run eyes:t06:test
+      - run: npm run eyes:t07:test
+      - run: npm run eyes:t08:test
+      - run: npm run eyes:t09:test
+      - run: npm run eyes:t28:engine:test
       - run: npm run host-kit:test
       - run: npm run workspace-shell-v0:test
       - run: npm run execution-output-selection-v0:test

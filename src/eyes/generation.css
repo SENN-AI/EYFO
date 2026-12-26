@@ -1,44 +1,40 @@
-.eyes-generation, .eyes-stack {
-  position: fixed;
-  z-index: 6;
-  top: 74px;
-  right: 20px;
-  width: 338px;
-  padding: 16px;
-  border-radius: 16px;
-  background: var(--eyes-paper-surface);
-  border: 1px solid var(--eyes-hairline);
-  box-shadow: 0 12px 28px #08080a66;
-  max-height: calc(100vh - 180px);
-  overflow: auto;
-  line-height: 1.55;
-  overflow-wrap: anywhere;
+.eyes-generation, .eyes-dialog, .eyes-region {
+  background: var(--surface); border: var(--line); box-shadow: 0 12px 36px #06060888;
+  padding: 18px; border-radius: 18px; overflow: auto; line-height: 1.55; overflow-wrap: anywhere;
 }
-.eyes-generation { z-index: 7; }
-.eyes-row, .eyes-references { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.eyes-generation p, .eyes-stack p, .eyes-references { color: var(--eyes-ink-secondary); font-size: 12px; }
-.eyes-generation select, .eyes-generation button, .eyes-stack button {
-  color: inherit;
-  background: var(--eyes-paper-elevated);
-  border-radius: 8px;
-  padding: 7px 9px;
-  font: inherit;
-  border: 1px solid var(--eyes-hairline);
-}
+.eyes-generation { position: absolute; z-index: 8; top: 50px; right: 20px; width: 390px; max-height: calc(100% - 205px); }
+.eyes-generation p, .eyes-region figcaption, .eyes-dialog p { font-size: 12px; color: var(--dim); }
+.eyes-row, .eyes-chips, .eyes-chips > div { display: flex; align-items: center; gap: 6px; }
+.eyes-row { flex-wrap: wrap; }
+.eyes-row button, .eyes-layers button, .eyes-region button { background: var(--raised); border: var(--line); }
 .eyes-generation blockquote { margin: 12px 0; user-select: text; max-height: 140px; overflow: auto; }
-.eyes-references figure { width: 48%; margin: 0 0 12px; }
-.eyes-crop { position: relative; cursor: crosshair; overflow: hidden; touch-action: none; }
-.eyes-crop img, .eyes-stack img { width: 100%; display: block; border-radius: 8px; }
+.eyes-layers { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 12px 0; }
+.eyes-layers b { color: var(--dim); font-weight: normal; font-size: 12px; }
+.eyes-layers button { width: 100%; margin-top: 7px; justify-content: space-between; }
+.eyes-layers button[aria-pressed=true] { border-color: rgb(244 242 236 / 42%); }
+.eyes-chips { position: absolute; bottom: calc(100% + 8px); left: 0; max-width: 100%; overflow: auto; scrollbar-width: thin; }
+.eyes-chips > div { flex: none; border-radius: 13px; background: var(--surface); border: var(--line); font-size: 12px; gap: 1px; }
+.eyes-chips button { padding: 6px; }
+.eyes-chips svg { border-radius: 7px; }
+.eyes-region figure { margin: 14px 0 0; }
+.eyes-crop { position: relative; width: fit-content; cursor: crosshair; overflow: hidden; touch-action: none; margin-bottom: 12px; }
+.eyes-crop img { display: block; max-width: 72vw; max-height: 52vh; width: auto; height: auto; }
 .eyes-crop i { position: absolute; outline: 1px solid white; box-shadow: 0 0 0 999px #11111499; }
-.eyes-stack { width: 226px; right: 28px; }
-.eyes-generation + .eyes-stack { right: 378px; }
-.eyes-stack img { margin: 10px 0; }
-.eyes-stack p { max-height: 96px; overflow: auto; user-select: text; }
-.eyes-stack[data-many=true] { box-shadow: 5px 5px #242427, 9px 9px #19191c; }
-.eyes-stack .eyes-row button { margin-left: auto; }
-@media (max-width: 860px) {
-  .eyes-top { gap: 4px; padding: 0 8px; }
-  .eyes-top > span { display: none; }
-  .eyes-top > b { margin-right: auto; }
-  .eyes-top > button { padding: 8px; }
+.eyes-shade { position: fixed; inset: 0; z-index: 11; background: #08080bbd; display: grid; place-items: center; }
+.eyes-dialog, .eyes-region { max-width: 90vw; max-height: 88vh; }
+.eyes-dialog > div { display: flex; gap: 16px; overflow: auto; margin-top: 12px; }
+.eyes-dialog article { width: min(295px, 36vw); flex: none; padding-bottom: 4px; }
+.eyes-dialog img { display: block; width: 100%; aspect-ratio: 1; object-fit: contain; border-radius: 12px; background: var(--chrome); }
+.eyes-dialog p { max-height: 85px; overflow: auto; user-select: text; }
+.eyes-links { position: absolute; top: 0; left: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; stroke: #636367; fill: none; }
+.eyes-card.eyes-stack { width: 224px; height: 224px; position: absolute; pointer-events: all; }
+.eyes-stack[data-many=true] { box-shadow: 5px 5px #333338, 9px 9px #212126; }
+.eyes-stack button.eyes-cover { width: 100%; height: 100%; padding: 0; border-radius: inherit; }
+.eyes-stack .eyes-review { margin-top: 12px; width: 100%; font-size: 12px; }
+@media (max-height: 580px) {
+  .eyes-generation { max-height: calc(100% - 146px); padding: 10px 14px; }
+  .eyes-layers { margin: 4px 0; }
+  .eyes-generation p { margin: 6px 0; }
+  .eyes-work:has(.eyes-generation) .eyes-empty { visibility: hidden; }
+  .eyes-work:has(.eyes-chips) .eyes-generation { max-height: calc(100% - 198px); }
 }

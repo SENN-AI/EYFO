@@ -1,0 +1,51 @@
+export type Sheet = { id: string; project: string; name: string; number: number; updated: string };
+export type Library = { active: string; sheets: Sheet[] };
+export type Layer = 'reader' | 'writer';
+export type Tool = { id: string; label: string; status: '待验证' | '已验证' | '不可用' };
+export type Options = Record<Layer, Tool[]>;
+export type Pair = Record<Layer, string>;
+export const roles = ['仅取结构', '锁定主体', '风格参考'] as const;
+export type Role = typeof roles[number];
+export type Box = { left: number; top: number; width: number; height: number };
+
+export function choosePair(options: Options, previous: Partial<Pair>): Pair {
+  function choose(layer: Layer) {
+    const usable = options[layer].filter(tool => tool.status !== '不可用');
+    return usable.find(tool => tool.id === previous[layer])?.id ?? usable[0]?.id ?? '';
+  }
+  return { reader: choose('reader'), writer: choose('writer') };
+}
+
+export function cropBox(start: { x: number; y: number }, end: { x: number; y: number }) {
+  const width = Math.abs(end.x - start.x), height = Math.abs(end.y - start.y);
+  if (width && height) return { left: Math.min(start.x, end.x), top: Math.min(start.y, end.y), width, height };
+}
+
+export async function post(route: string, payload: object) {
+  const response = await fetch('/api/eyes/' + route, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error('操作失败，请检查素材、画布版本与锁定状态');
+  return response;
+}
+
+export async function importImage(file: File, position: { x: number; y: number }) {
+  if (file.size > 18 * 1024 * 1024) throw new Error('图片不能超过 18 MiB');
+  const data = new Uint8Array(await file.arrayBuffer());
+  const chunks: string[] = [];
+  // Multiple of three so only the last chunk can contain base64 padding.
+  for (let i = 0; i < data.length; i += 24576) {
+    chunks.push(btoa(String.fromCharCode(...data.subarray(i, i + 24576))));
+  }
+  return { kind: 'import' as const, name: file.name || '图片', bytes: chunks.join(''), position };
+}
+
+export function inlineText(id: string, body?: string) {
+  return {
+    id,
+    commit(value?: string) {
+      const text = value?.trim();
+      if (text && text !== body) return { kind: 'changeText' as const, id, text };
+    },
+  };
+}

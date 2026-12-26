@@ -74,7 +74,9 @@ module.exports = async function run(mode, ipc) {
     for (let i = 0; i < 100; i++) samples.push(await select(i % 2 ? first : second))
     for (let i = 0; i < 100; i++) samples.push(await wheel(i % 2 ? 8 : -8, true))
     for (let i = 0; i < 100; i++) samples.push(await drag(first, i % 2 ? -12 : 12))
-    get('.eyes-top button').click()
+    get('.eyes-rail button:nth-child(2)').click()
+    await until(() => get('.eyes-drawer > button'), 35)
+    get('.eyes-drawer > button').click()
     const active = () => !!get('output[data-active="true"] small')?.textContent && !!get('output span')?.textContent
     await until(active, 16)
     const before = get('output small').textContent
@@ -100,6 +102,8 @@ module.exports = async function run(mode, ipc) {
     const dropped = nodes().at(-1).getBoundingClientRect()
     check(Math.abs(dropped.x - 730) < 2 && Math.abs(dropped.y - 400) < 2, 22)
     const field = get('.eyes-compose input')
+    get('[title="本地文字模式"]').click()
+    await frame()
     field.focus()
     field.value = '选字'
     const enter = (init = {}) => field.dispatchEvent(new KeyboardEvent('keydown', {
@@ -116,7 +120,9 @@ module.exports = async function run(mode, ipc) {
     enter()
     await until(() => nodes().length === 102 && saved(), 24)
     field.blur()
-    get('.eyes-top button').click()
+    get('.eyes-rail button:nth-child(2)').click()
+    await until(() => get('.eyes-drawer > button'), 35)
+    get('.eyes-drawer > button').click()
     await until(() => get('output[data-active="true"] small')?.textContent && get('output span')?.textContent, 33)
     const stage = get('output small').textContent
     let blurred = 0

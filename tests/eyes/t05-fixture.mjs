@@ -23,7 +23,9 @@ export async function setup(t, adapterFactory) {
     if (adapterFactory) return adapterFactory(control, store)
     const cache = store.observe('test', 'local')
     const tool = { key: 'local', cache, check: cache.read }
-    return { store, async close() {}, async adapters(id) {
+    return { store, async close() {}, async tools() {
+      return control.options ?? { reader: [], writer: [] }
+    }, async adapters(id) {
       counts.discover++
       return {
         reader: { id, recipient: 'test', tool, async analyze(run) {
@@ -47,7 +49,7 @@ export async function setup(t, adapterFactory) {
             await control.hold
             await mkdir(run.turn.output)
             const savedPath = join(run.turn.output, 'output.png')
-            await writeFile(savedPath, png)
+            await writeFile(savedPath, control.png)
             return { type: 'imageGeneration', requestId: run.request.requestId, eventId: randomUUID(),
               savedPath, actualModel: 'fixture', evidence: [] }
           } },

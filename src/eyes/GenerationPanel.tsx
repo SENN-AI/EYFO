@@ -1,16 +1,23 @@
-import { useEffect, useRef, useState, type PointerEvent } from 'react';
+import { useEffect, useRef, useState, type PointerEvent, type RefObject } from 'react';
+import type { Node } from '@xyflow/react';
+import { ArrowUp, ImagePlus, X, Type } from 'lucide-react';
+import { Candidates, type Result } from './Candidates';
+import { LayerPicker } from './LayerPicker';
+import { compositionGuard } from './input';
+import { choosePair, cropBox, roles, type Box, type Pair, type Role, type Options } from './workbench';
 import type { BoardSnapshot } from '../core/types';
 import './generation.css';
 
-type Box = { left: number; top: number; width: number; height: number };
 type Image = { id: string; title: string; preview: string; width: number; height: number };
-type Result = { id: string; width: number; height: number; stale: boolean; adopted: boolean; review: string; note?: string };
 type Preview = { step: 'read' | 'generate'; approval: string; reader: string; writer: string; requested: string;
   model: string; prompt: string; inputs: { id: string; crop: Box }[] };
 type Sample = { name: string; bytes: string };
 type Props = {
   selected: Image[]; saving: boolean; version: string; scope: object; locked: boolean;
-  brief(): string; onSamples(samples: Sample[]): Promise<string[]>;
+  nodes: Node[]; pair: Pair; remember(pair: Pair): Promise<void>; remove(id: string): void;
+  input: RefObject<HTMLInputElement | null>; add(): void; note(text: string): void;
+  roles: Record<string, Role>; tag(id: string, role: Role): void; mac: boolean;
+  onBusy(busy: boolean): void; onSamples(samples: Sample[]): Promise<string[]>;
   onBoard(board: BoardSnapshot): void;
 };
 const stages: Record<string, string> = { read: '正在理解选区', generate: '正在生成', review: '正在回看成品',
@@ -29,13 +36,13 @@ function Reference({ image, crop, onCrop }: { image: Image; crop?: Box; onCrop(b
   }
   return <figure>
     <div className="eyes-crop" onPointerDown={event => {
+      if (event.button !== 0) return;
       start.current = pixel(event);
       event.currentTarget.setPointerCapture(event.pointerId);
     }} onPointerMove={event => {
       if (!start.current) return;
-      const { x, y } = pixel(event);
-      const width = Math.abs(x - start.current.x), height = Math.abs(y - start.current.y);
-      if (width && height) onCrop({ left: Math.min(start.current.x, x), top: Math.min(start.current.y, y), width, height });
+      const box = cropBox(start.current, pixel(event));
+      if (box) onCrop(box);
     }} onPointerUp={() => { start.current = null; }} onPointerCancel={() => { start.current = null; }}>
       <img src={image.preview} draggable={false} alt={image.title} style={{ aspectRatio: image.width / image.height }}/>
       {crop && <i style={{ left: crop.left / image.width * 100 + '%', top: crop.top / image.height * 100 + '%',
@@ -48,16 +55,22 @@ function Reference({ image, crop, onCrop }: { image: Image; crop?: Box; onCrop(b
 
 export function GenerationPanel(props: Props) {
   const [open, setOpen] = useState(false);
-  const [reader, setReader] = useState('agy-understanding');
+  const [options, setOptions] = useState<Options>();
+  const [pair, setPair] = useState(props.pair);
+  const [local, setLocal] = useState(false);
+  const [cropId, setCropId] = useState('');
+  const [loading, setLoading] = useState(false);
+  const ime = useRef(compositionGuard());
   const [crops, setCrops] = useState<Record<string, Box | undefined>>({});
   const [results, setResults] = useState<Result[]>([]);
-  const [index, setIndex] = useState(0);
+
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [preview, setPreview] = useState<Preview>();
-  const current = results[index] ?? results[0];
-  const selection = props.selected.map(({ id }) => ({ id, crop: crops[id] }));
-  const binding = JSON.stringify([props.version, selection, reader]);
+  const current = props.selected.find(image => image.id === cropId);
+  const selection = props.selected.map(({ id }) => ({ id, crop: crops[id], role: props.roles[id] ?? roles[2] }));
+  const binding = JSON.stringify([props.version, selection, pair]);
+  const revision = useRef(0);
   const view = useRef(0);
   async function request(operation: string, payload: object = {}) {
     const response = await fetch('/api/eyes/generation', { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -72,49 +85,86 @@ export function GenerationPanel(props: Props) {
     setResults(status.candidates);
     if (status.stage) setMessage(stages[status.stage]);
   }
-  useEffect(() => { setPreview(undefined); }, [binding]);
+  useEffect(() => { revision.current++; setPreview(undefined); }, [binding]);
   useEffect(() => {
     const load = () => { void refresh().catch(() => setMessage('候选读取失败')); };
-    load();
+    if (!busy) load();
     if (busy) {
       const timer = setInterval(load, 1200);
       return () => clearInterval(timer);
     }
   }, [busy, props.version]);
   async function act(work: () => Promise<void>) {
-    if (busy) return;
+    if (busy || loading) return;
+    props.onBusy(true);
     setBusy(true);
     setMessage('');
     setPreview(undefined);
     try { await work(); } catch (error) { setMessage((error as Error).message); }
-    finally { setBusy(false); }
+    finally { setBusy(false); props.onBusy(false); }
   }
-  function plan(mode: string) {
-    const text = mode === 'verify' ? '' : props.brief();
-    if (!text && mode === 'compose') return setMessage('请在下方输入创意，无需按回车');
-    void act(async () => setPreview(await request('preview', { selection, text, mode, reader, version: props.version })));
+  async function discover() {
+    setLoading(true);
+    setMessage('');
+    try {
+      const found: Options = await request('tools');
+      const recent = choosePair(found, pair);
+      setOptions(found);
+      setPair(recent);
+      return recent;
+    } catch {
+      setOptions({ reader: [], writer: [] });
+      setPair({ reader: '', writer: '' });
+      setMessage('本机工具暂不可用，仍可添加文字与导出');
+    } finally { setLoading(false); }
   }
+  function plan(mode: string, chosen = pair) {
+    const text = mode === 'verify' ? '' : props.input.current!.value.trim();
+    if (!text && mode === 'compose') return setMessage('请在下方输入创意');
+    if (!chosen.reader || !chosen.writer) return setMessage('尚未配置双层组合，可直接添加本地文字');
+    void act(async () => {
+      await props.remember(chosen);
+      const before = revision.current;
+      const next = await request('preview', { selection, text, mode, ...chosen, version: props.version });
+      if (before === revision.current) setPreview(next);
+      else setMessage('需求或选区已变更，请重新预览');
+    });
+  }
+  async function submit() {
+    const text = props.input.current?.value.trim();
+    if (!text || busy || loading) return;
+    if (!local && selection.length) {
+      setOpen(true);
+      const chosen = options ? pair : await discover();
+      if (chosen?.reader && chosen.writer) return plan('compose', chosen);
+      setOpen(false);
+    }
+    props.note(text);
+    props.input.current!.value = '';
+  }
+  const canRun = !!pair.reader && !!pair.writer && !loading && !busy && !props.saving;
   return <>
-    <button aria-expanded={open} onClick={() => setOpen(!open)}>理解 × 执行 {open ? '▴' : '▾'}</button>
+    <button className="eyes-picker" aria-expanded={open} onClick={() => {
+      if (!open && !busy && !loading && !preview) void discover();
+      setOpen(!open);
+    }}>理解 × 执行 {open ? '▴' : '▾'}</button>
     {open && <section className="eyes-generation">
-      <div className="eyes-row">
-        <select aria-label="理解层" value={reader} disabled={busy} onChange={e => setReader(e.target.value)}>
-          <option value="agy-understanding">Antigravity · 只读</option>
-          <option value="codex-vision">Codex · 只读</option>
-        </select>
-        × Codex 原生生图
-      </div>
-      <p>按住 ⌘ 多选图片，拖动下方预览框选局部。最多 4 张。</p>
-      {!preview && <div className="eyes-references">{props.selected.map(image => <Reference key={image.id} image={image}
-        crop={crops[image.id]} onCrop={crop => { if (!busy) setCrops({ ...crops, [image.id]: crop }); }} />)}</div>}
+      <header><b>本机工具</b><button title="关闭工具" onClick={() => setOpen(false)}><X size={15}/></button></header>
+      {loading ? <p>正在检查安装状态…</p> : options && <LayerPicker options={options} pair={pair} disabled={busy}
+        choose={(layer, id) => {
+          const next = { ...pair, [layer]: id };
+          setPair(next);
+          void props.remember(next).catch(() => setMessage('组合未保存，请重试'));
+        }}/>}
+      <p>按住 {props.mac ? '⌘' : 'Ctrl'} 多选，点击输入框上方缩略图框选。最多 4 张，默认 1 稿。</p>
       {!preview && <div className="eyes-row">
-        <button disabled={busy || props.saving || props.locked} onClick={() => void act(async () => {
+        <button disabled={loading || busy || props.saving || props.locked} onClick={() => void act(async () => {
           const ids = await props.onSamples(await request('samples'));
           setCrops({ [ids[1]]: { left: 64, top: 64, width: 384, height: 384 } });
           setMessage('已选 A 与 B 局部，C 留在画布。请先验证读图。');
         })}>添加测试图</button>
-        <button disabled={busy || props.saving || selection.length !== 2} onClick={() => plan('verify')}>验证读图</button>
-        <button className="eyes-primary" disabled={busy || props.saving || !selection.length || selection.length > 4}
+        <button disabled={!canRun || selection.length !== 2} onClick={() => plan('verify')}>验证读图</button>
+        <button className="eyes-primary" disabled={!canRun || !selection.length || selection.length > 4}
           onClick={() => plan('compose')}>预览需求</button>
       </div>}
       {preview && <div className="eyes-approval">
@@ -131,23 +181,56 @@ export function GenerationPanel(props: Props) {
         <div className="eyes-row"><button onClick={() => setPreview(undefined)}>取消</button>
           <button className="eyes-primary" disabled={busy || props.saving} onClick={() => void act(async () => {
             setMessage(stages[preview.step]);
+            const before = revision.current;
             const result = await request('confirm', { approval: preview.approval });
+            if (result.approval && before !== revision.current) return setMessage('需求或选区已变更，请重新预览');
             if (result.approval) { setMessage(''); setPreview(result); return; }
             setMessage([stages[result.status], result.text].filter(Boolean).join(' · '));
-            setIndex(0);
+            if (result.status === 'verified') await discover();
+            if (['reviewed', 'unreviewed'].includes(result.status)) setOpen(false);
           })}>{preview.step === 'read' ? '确认发送选区' : '确认生成并回看'}</button></div>
       </div>}
       <p role="status">{message || (busy ? '正在核对本机工具…' : '选中与框选仅在本机进行')}</p>
     </section>}
-    {current && <aside className="eyes-stack" data-many={results.length > 1}>
-      <div className="eyes-row"><b>{current.adopted ? '已采纳' : 'AI 生成'}</b><small>{current.width} × {current.height}</small>
-        <button disabled={results.length === 1} onClick={() => setIndex((index + 1) % results.length)}>↗ {index + 1} / {results.length} 张</button>
-      </div>
-      <img src={'/api/eyes/candidate/' + current.id + '.png'} alt="生成候选" />
-      <p>{current.review === 'unreviewed' ? '未评审' : current.note || '已回看'}</p>
-      {!current.adopted && <button className="eyes-primary" disabled={current.stale || props.saving || props.locked || busy}
-        onClick={() => void act(async () => props.onBoard(await request('adopt', { id: current.id, version: props.version })))}>
-        {current.stale ? '原稿已变更 · 保留候选' : '采纳'}</button>}
-    </aside>}
+    <Candidates nodes={props.nodes} results={results} disabled={props.saving || busy || props.locked}
+      adopt={id => void act(async () => {
+        try { props.onBoard(await request('adopt', { id, version: props.version })); }
+        catch (error) { setOpen(true); throw error; }
+      })}/>
+    {current && <div className="eyes-shade" onClick={() => setCropId('')}>
+      <section className="eyes-region" onClick={e => e.stopPropagation()}>
+        <header><b>拖动框选局部 · 仅在本机</b><button onClick={() => setCropId('')}>完成</button></header>
+        <Reference image={current} crop={crops[current.id]}
+          onCrop={crop => setCrops({ ...crops, [current.id]: crop })}/>
+      </section>
+    </div>}
+    <div className="eyes-compose">
+      {!!props.selected.length && <div className="eyes-chips">
+        {props.selected.map(image => {
+          const crop = crops[image.id];
+          return <div key={image.id}>
+            <button title="框选局部" onClick={() => setCropId(image.id)}>
+              <svg width="34" height="34" preserveAspectRatio="xMidYMid slice" viewBox={crop ? [crop.left, crop.top, crop.width, crop.height].join(' ') : '0 0 ' + image.width + ' ' + image.height}>
+                <image href={image.preview} width={image.width} height={image.height} preserveAspectRatio="none"/>
+              </svg>{crop ? '局部' : '整图'}
+            </button>
+            <select aria-label="参考用途" value={props.roles[image.id] ?? roles[2]} onChange={e => props.tag(image.id, e.target.value as Role)}>
+              {roles.map(role => <option key={role}>{role}</option>)}
+            </select>
+            <button title="移除参考" onClick={() => props.remove(image.id)}><X size={14}/></button>
+          </div>;
+        })}
+      </div>}
+      <button title="添加图片" onClick={props.add}><ImagePlus size={18}/></button>
+      <button title="本地文字模式" aria-pressed={local} onClick={() => { setLocal(!local); props.input.current?.focus(); }}><Type size={17}/></button>
+      <input ref={props.input} maxLength={500} placeholder={local ? '输入文字，回车添加到画布…' : '说出你的创意…'}
+        onCompositionStart={() => ime.current.start()} onCompositionEnd={e => ime.current.end(e.timeStamp)}
+        onChange={() => { revision.current++; setPreview(undefined); }}
+        onKeyDown={e => {
+          if (ime.current.submit(e.nativeEvent)) { e.preventDefault(); void submit(); }
+        }}/>
+      <button className="eyes-primary" disabled={busy || loading} title={local || !selection.length ? '添加文字' : '预览需求，离线时添加文字'}
+        onClick={() => void submit()}><ArrowUp size={18}/></button>
+    </div>
   </>;
 }

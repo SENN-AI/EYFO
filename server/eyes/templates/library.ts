@@ -1,0 +1,70 @@
+import { lstat, mkdir, readFile, readdir, realpath } from 'node:fs/promises';
+import { join } from 'node:path';
+import { z } from 'zod';
+import { rejectProject } from '../../../desktop/platform/cli';
+import { publishOnce } from '../atomic-file';
+
+export type LibraryLocation = { userData: string; projectRoots: readonly string[] };
+
+// Each collection has its own append order. A racing save must re-read and
+// check its base version again before it can claim the next position.
+export function localLibrary<T>(
+  location: LibraryLocation, collection: 'templates' | 'preferences',
+  schema: z.ZodType<T>, key: (record: T) => [string, number],
+) {
+  async function directory() {
+    rejectProject(location.userData, location.projectRoots);
+    const root = join(await realpath(location.userData), 'eyes-' + collection);
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    if (!(await lstat(root)).isDirectory()) throw new Error('unsafe_library');
+    rejectProject(root, location.projectRoots);
+    return root;
+  }
+
+  async function read() {
+    const root = await directory();
+    const names = (await readdir(root)).filter(name => name.endsWith('.json')).sort();
+    const history = new Map<string, T[]>();
+    const filename = (index: number) => String(index).padStart(10, '0') + '.json';
+    for (const [index, name] of names.entries()) {
+      if (name !== filename(index + 1)) throw new Error('incomplete_library');
+      const path = join(root, name);
+      const stat = await lstat(path);
+      if (!stat.isFile() || stat.nlink !== 1) throw new Error('unsafe_record');
+      const record = schema.parse(JSON.parse(await readFile(path, 'utf8')));
+      const [id, version] = key(record);
+      const versions = history.get(id) ?? [];
+      if (version !== versions.length + 1) throw new Error('incomplete_history');
+      versions.push(record);
+      // Keep the most recently confirmed rule last when two affect one parameter.
+      history.delete(id);
+      history.set(id, versions);
+    }
+    return {
+      history,
+      async append(input: T) {
+        const record = schema.parse(input);
+        const [id, version] = key(record);
+        if (version !== (history.get(id)?.length ?? 0) + 1) throw new Error('version_conflict');
+        const bytes = Buffer.from(JSON.stringify(record));
+        const path = join(root, filename(names.length + 1));
+        if (!(await publishOnce(path, bytes)).equals(bytes)) throw new Error('version_conflict');
+        return record;
+      },
+    };
+  }
+
+  return {
+    read,
+    async get(id: string, version?: number) {
+      const versions = (await read()).history.get(z.uuid().parse(id));
+      const record = versions?.at(version === undefined ? -1 : z.int().positive().parse(version) - 1);
+      if (!record) throw new Error('unknown_version');
+      return record;
+    },
+    async list() {
+      const { history } = await read();
+      return Array.from(history.values(), versions => versions[versions.length - 1]);
+    },
+  };
+}

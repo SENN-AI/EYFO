@@ -171,10 +171,15 @@
     "eyes:t26:test": "tsc -p desktop && node --import tsx --test --test-concurrency=1 tests/eyes/t26-win-cli-a37.test.mjs tests/eyes/t26-win-process-a38.test.mjs",
     "eyes:t25:test": "npm run eyes:a08:test && node --test tests/eyes/t25-win-packaged.test.mjs",
     "eyes:t02:test": "node --test tests/eyes/t02-service-boundary.test.mjs",
+    "eyes:t06:test": "node --import tsx --test tests/eyes/t06-a09-workbench.test.mjs",
     "eyes:t05:offline:test": "node --import tsx --test tests/eyes/t05-*.test.mjs",
     "eyes:t04:test": "tsc -p desktop && node --import tsx --test tests/eyes/t04-*.test.mjs",
     "desktop:package:mac": "electron-forge package --platform=darwin --arch=arm64",
-    "desktop:package:win": "electron-forge package --platform=win32 --arch=x64"
+    "desktop:package:win": "electron-forge package --platform=win32 --arch=x64",
+    "eyes:t07:test": "tsc -p desktop && node --import tsx --test tests/eyes/t07-layer-switching.test.mjs",
+    "eyes:t08:test": "tsc -p desktop && node --import tsx --test tests/eyes/t08-authority-a12-a13.test.mjs tests/eyes/t08-concurrency-a18.test.mjs tests/eyes/t08-recovery-billing-a19-a20.test.mjs",
+    "eyes:t09:test": "tsc -p desktop && node --import tsx --test tests/eyes/t09-templates-prefs-a17.test.mjs",
+    "eyes:t28:engine:test": "node --import tsx --test tests/eyes/t28-a42-a44.test.mjs"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.16",

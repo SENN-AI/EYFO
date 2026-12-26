@@ -1,21 +1,41 @@
 import { GenerationPanel } from './GenerationPanel';
-import { memo, useEffect, useRef, useState } from 'react';
-import { Background, ReactFlow, useNodesState, type Node, type NodeProps, type ReactFlowInstance } from '@xyflow/react';
-import { ArrowUp, Focus, ImagePlus } from 'lucide-react';
+import { createContext, useContext, memo, useMemo, useEffect, useRef, useState } from 'react';
+import { Background, ReactFlowProvider, ReactFlow, useNodesState, type Node, type NodeProps, type ReactFlowInstance } from '@xyflow/react';
+import { Focus, ImagePlus, Images, Keyboard, Layers, SlidersHorizontal, MousePointer2, Hand, Plus, X, Image, Type, Download } from 'lucide-react';
 import { loadPluginSettingsState } from '../core/pluginFoundationConfigClient';
 import { loadWorkspaceSummary } from '../core/boardStore';
 import { loadExecutionProviderSettings } from '../core/executionProviderClient';
 import { loadProjectWorkflowAuthoring } from '../core/workflowAuthoringClient';
 import type { BoardSnapshot } from '../core/types';
 import type { Edit } from './commands';
-import { compositionGuard } from './input';
+import { Home, Tabs, type Navigate } from './Home';
+import { Shortcuts } from './LayerPicker';
+import { importImage, inlineText, post, type Library, type Pair, type Role } from './workbench';
+import { compositionGuard, keyIntent, shortcutLabel } from './input';
 import './paper.css';
 
 type Card = Node<{ title: string; body?: string; thumbnail?: string; dimensions?: string }, 'paper'>;
-const nodeTypes = { paper: memo(function Paper({ data }: NodeProps<Card>) {
+const Editor = createContext<{ editing: string; finish(value?: string): void; tags: Record<string, Role> } | null>(null);
+const nodeTypes = { paper: memo(function Paper({ data, id }: NodeProps<Card>) {
+  const { editing, finish, tags } = useContext(Editor)!;
+  const ime = useRef(compositionGuard());
+  const cancel = useRef(false);
   return <article className="eyes-card">
-    <header><span>{data.title}</span><small>{data.dimensions}</small></header>
-    {data.thumbnail ? <img src={data.thumbnail} alt={data.title} draggable={false} /> : <p>{data.body}</p>}
+    <header>{data.thumbnail ? <Image size={14}/> : <Type size={14}/>}<span>{data.title}</span><small>{data.dimensions}</small></header>
+    {data.thumbnail ? <>
+      <img src={data.thumbnail} alt={data.title} draggable={false} />
+      <span className="eyes-tag">{tags[id] ?? (data.title === '已采纳 · AI 生成' ? '已采纳' : '风格参考')}</span>
+    </> : editing !== id ? <p>{data.body}</p> :
+      <textarea className="nodrag nowheel" autoFocus defaultValue={data.body} maxLength={500}
+        onFocus={e => { cancel.current = false; e.target.select(); }}
+        onBlur={e => finish(cancel.current ? undefined : e.target.value.trim())}
+        onCompositionStart={() => ime.current.start()} onCompositionEnd={e => ime.current.end(e.timeStamp)}
+        onKeyDown={e => {
+          e.stopPropagation();
+          if (e.key === 'Escape' && !e.nativeEvent.isComposing) { cancel.current = true; e.currentTarget.blur(); }
+          if (ime.current.submit(e.nativeEvent)) { e.preventDefault(); e.currentTarget.blur(); }
+        }}/>
+    }
   </article>;
 }) };
 
@@ -25,22 +45,11 @@ function cards(board: BoardSnapshot): Card[] {
     const image = data.assetId && assets.get(data.assetId);
     return {
       id: blockId, type: 'paper', position, ...size,
-      data: { title: data.title, body: data.body, ...(image ? {
+      data: { title: data.title, body: data.body, dimensions: size.width + ' × ' + size.height, ...(image ? {
         thumbnail: image.previewUrl, dimensions: image.width + ' × ' + image.height,
       } : {}) },
     };
   });
-}
-
-async function encode(file: File) {
-  if (file.size > 18 * 1024 * 1024) throw new Error('图片不能超过 18 MiB');
-  const reader = new FileReader();
-  const result = new Promise<string>((resolve, reject) => {
-    reader.onload = () => resolve(String(reader.result).split(',')[1]);
-    reader.onerror = () => reject(new Error('无法读取图片'));
-  });
-  reader.readAsDataURL(file);
-  return result;
 }
 
 async function inspect(scope: object, onLine: (line: string) => void) {
@@ -63,16 +72,35 @@ async function inspect(scope: object, onLine: (line: string) => void) {
   if (!complete || pending) throw new Error('incomplete progress');
 }
 
-async function post(route: string, payload: object) {
-  const response = await fetch('/api/eyes/' + route, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
-  });
-  if (!response.ok) throw new Error('操作失败，请检查图片格式、画板版本和锁定状态');
-  return response;
-}
+type Index = Library & { pair: Pair };
+type Session = { library: Index; initial: BoardSnapshot; idea?: string };
 
 export function Desk({ initial }: { initial: BoardSnapshot }) {
-  const scope = { projectId: initial.project.projectId, boardId: initial.board.boardId };
+  const [session, setSession] = useState<Session>();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    void fetch('/api/eyes/library').then(async response => {
+      if (!response.ok) throw new Error();
+      setSession({ initial, library: await response.json() });
+    }).catch(() => setFailed(true));
+  }, [initial]);
+  if (!session) return <main className="eyes-desk">{failed ? '无法读取本地项目' : '正在打开画布…'}</main>;
+  return <ReactFlowProvider key={session.library.active}><Canvas {...session} switchTo={setSession}/></ReactFlowProvider>;
+}
+
+function Canvas({ initial, library, idea, switchTo }: Session & { switchTo(value: Session): void }) {
+  const bridge = (window as Window & { eyes?: { mac: boolean; reveal?(name: string): Promise<void> } }).eyes;
+  const mac = !!bridge?.mac;
+  const scope = { projectId: initial.project.projectId, boardId: initial.board.boardId, sheet: library.active };
+  const active = library.sheets.find(s => s.id === library.active)!;
+  const [home, setHome] = useState(false);
+  const [panel, setPanel] = useState('');
+  const [pan, setPan] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [tags, setTags] = useState<Record<string, Role>>({});
+  const [exported, setExported] = useState<{ name: string; width: number; height: number }>();
+  const [editing, setEditing] = useState<ReturnType<typeof inlineText>>();
+  const exportButton = useRef<HTMLButtonElement>(null);
   const latest = useRef(initial);
   const flow = useRef<ReactFlowInstance<Card> | null>(null);
   const [first] = useState(() => cards(initial));
@@ -87,7 +115,8 @@ export function Desk({ initial }: { initial: BoardSnapshot }) {
   const queue = useRef(Promise.resolve());
   const input = useRef<HTMLInputElement>(null);
   const choose = useRef<HTMLInputElement>(null);
-  const ime = useRef(compositionGuard());
+  const preferences = useRef(Promise.resolve());
+  useEffect(() => { if (idea && input.current) input.current.value = idea; }, [idea]);
 
   useEffect(() => {
     const id = initial.project.projectId;
@@ -137,23 +166,42 @@ export function Desk({ initial }: { initial: BoardSnapshot }) {
   }
 
   function center() {
-    const point = flow.current!.screenToFlowPosition({ x: innerWidth / 2, y: innerHeight / 2 });
-    return { x: point.x - 112, y: point.y - 63 };
+    const api = flow.current!;
+    const point = api.screenToFlowPosition({ x: innerWidth / 2, y: innerHeight / 2 });
+    const spot = { x: point.x - 112, y: point.y - 63 };
+    const existing = api.getNodes();
+    for (let i = 0; i < 9; i++) {
+      const x = spot.x + [0, -250, 250][i % 3], y = spot.y + [0, -258, 258][Math.floor(i / 3)];
+      if (!existing.some(n => Math.abs(n.position.x - x) < 236 && Math.abs(n.position.y - y) < 248)) return { x, y };
+    }
+    return spot;
   }
   function add(files: File[], position = center()) {
-    files.forEach((file, i) => commit(async () => ({
-      kind: 'import', name: file.name || '图片', bytes: await encode(file),
-      position: { x: position.x + i * 32, y: position.y + i * 32 },
+    setHome(false);
+    files.forEach((file, i) => commit(() => importImage(file, {
+      x: position.x + (i % 3) * 250, y: position.y + Math.floor(i / 3) * 265,
     })));
   }
   useEffect(() => {
+    if (home) return;
+    function key(event: KeyboardEvent) {
+      // Electron consumes accelerators before DOM dispatch. Web fixtures
+      // retain native clipboard events and native input editing.
+      if (event.defaultPrevented) return;
+      const intent = keyIntent(event, mac);
+      if (!intent || intent === 'copy' || intent === 'paste') return;
+      if (intent !== 'export' && (event.target as Element)?.matches?.('input,textarea,select,[contenteditable]')) return;
+      event.preventDefault();
+      window.dispatchEvent(new CustomEvent('eyes-edit', { detail: intent }));
+    }
     function edit(event: Event) {
       const kind = (event as CustomEvent).detail;
+      if (kind === 'export') exportButton.current?.click();
       if (kind === 'selectAll') setNodes(rows => rows.map(node => ({ ...node, selected: true })));
       if (kind === 'undo' || kind === 'redo') commit(() => ({ kind }));
     }
     function copy(event: ClipboardEvent) {
-      if (event.target === input.current || !event.clipboardData) return;
+      if ((event.target as Element)?.matches?.('input,textarea') || !event.clipboardData) return;
       const ids = flow.current?.getNodes().filter(node => node.selected).map(node => node.id);
       if (!ids?.length) return;
       event.preventDefault();
@@ -166,23 +214,23 @@ export function Desk({ initial }: { initial: BoardSnapshot }) {
       if (images.length) {
         event.preventDefault();
         add(images);
-      } else if (event.target !== input.current && data.types.includes('application/x-eyes-nodes')) {
+      } else if (!(event.target as Element)?.matches?.('input,textarea') && data.types.includes('application/x-eyes-nodes')) {
         event.preventDefault();
         const ids = data.getData('application/x-eyes-nodes');
         commit(() => ({ kind: 'duplicate', ids: JSON.parse(ids) }));
       }
     }
+    window.addEventListener('keydown', key);
     window.addEventListener('eyes-edit', edit);
     window.addEventListener('copy', copy);
     window.addEventListener('paste', paste);
     return () => {
+      window.removeEventListener('keydown', key);
       window.removeEventListener('eyes-edit', edit);
       window.removeEventListener('copy', copy);
       window.removeEventListener('paste', paste);
     };
-  }, []);
-
-  const [editing, setEditing] = useState('');
+  }, [home]);
   const board = latest.current;
   const locked = board.blocks.some(b => b.data.groupContentLocked);
   const selected = nodes.filter(node => node.selected && node.data.thumbnail).map(node => {
@@ -192,19 +240,51 @@ export function Desk({ initial }: { initial: BoardSnapshot }) {
       width: asset!.width!, height: asset!.height! };
   });
 
-  function submit() {
-    const value = input.current!.value.trim();
-    if (!value || !flow.current) return;
-    if (editing) {
-      commit(() => ({ kind: 'changeText', id: editing, text: value }));
-      setEditing('');
-      input.current!.value = '';
-      return;
-    }
-    const position = center();
-    commit(() => ({ kind: 'note', text: value, position }));
-    input.current!.value = '';
+  const sheets = library.sheets.filter(s => s.project === active.project).sort((a,b) => a.number - b.number);
+  const projects = [...new Map([...library.sheets]
+    .map(s => [s.project, s])).values()].map(s => s.project === active.project ? { ...active, updated: board.board.updatedAt } : s)
+    .sort((a, b) => b.updated.localeCompare(a.updated));
+  const go: Navigate = (kind, id, idea) => {
+    if (busy || saving) return setError('请等待当前操作完成');
+    if (id === active.id) { setHome(false); return; }
+    setBusy(true);
+    void preferences.current.then(async () => {
+      const response = await post('library', { ...scope, version: latest.current.board.updatedAt, action: { kind, id } });
+      const result = await response.json();
+      switchTo({ initial: result.snapshot, library: result.library, idea });
+    }).catch(() => { setError('切换失败，请重试'); setBusy(false); });
+  };
+  function remember(pair: Pair) {
+    const save = preferences.current.then(async () => {
+      await post('library', { ...scope, version: latest.current.board.updatedAt, action: { kind: 'pair', pair } });
+    });
+    preferences.current = save.catch(() => setError('组合未保存'));
+    return save;
   }
+  function toggle(name: string) { setPanel(value => value === name ? '' : name); }
+  function locate(id: string) {
+    setNodes(rows => rows.map(n => ({ ...n, selected: n.id === id })));
+    void flow.current?.fitView({ nodes: [{ id }], maxZoom: 1 });
+    setPanel('');
+  }
+  async function savePng(target: 'canvas' | 'adopted') {
+    setPanel('');
+    setExported(undefined);
+    setError('');
+    setBusy(true);
+    try {
+      await queue.current;
+      const response = await post('export', { ...scope, version: latest.current.board.updatedAt, target });
+      setExported(await response.json());
+    } catch { setError('无法导出，请检查文字溢出、画布范围或原图'); }
+    finally { setBusy(false); }
+  }
+  // Avoid invalidating every card during viewport and position changes.
+  const editor = useMemo(() => ({ editing: editing?.id ?? '', tags, finish(value?: string) {
+    const change = editing?.commit(value);
+    if (change) commit(() => change);
+    setEditing(undefined);
+  } }), [editing, tags]);
   return <main className="eyes-desk" data-ready={ready} data-saving={saving}
     onDragOver={event => event.preventDefault()}
     onDrop={event => {
@@ -213,18 +293,24 @@ export function Desk({ initial }: { initial: BoardSnapshot }) {
         x: event.clientX, y: event.clientY,
       }));
     }}>
-    <header className="eyes-top">
-      <b>EYES</b><span>{initial.board.name}　/　{nodes.length} 个节点</span>
-      <span>{saving ? '保存中' : '本地画板'}</span>
-      <button disabled={running || !nodes.some(n => n.data.thumbnail)} onClick={() => {
-        setRunning(true);
-        setError('');
-        void inspect(scope, setText).catch(() => setError('素材检查中断')).finally(() => setRunning(false));
-      }}>检查素材</button>
-      <button disabled={!nodes.length || !!saving}
-        onClick={() => commit(() => ({ kind: 'contentLock', locked: !locked }))}>{locked ? '解锁全组' : '锁定全组'}</button>
+    <Tabs home={home} active={active} projects={projects} go={go} onHome={() => { setPanel(''); setHome(true); }}/>
+    {home && <Home projects={projects} active={active} board={board} go={go} add={() => choose.current?.click()}/>}
+    <input hidden ref={choose} type="file" accept="image/png,image/jpeg,image/webp" multiple
+      onChange={event => { add([...event.target.files!]); event.target.value = ''; }}/>
+    <section className="eyes-work" style={home ? { visibility: 'hidden' } : undefined}>
+      <header className="eyes-top">
+        <b title={saving ? '保存中' : '已自动保存'}>{active.name}</b>
+        <div className="eyes-boards">{sheets.map(s => <button key={s.id} aria-pressed={s.id === active.id}
+          onClick={() => go('open', s.id)}>画布 {s.number}</button>)}</div>
+        <button title="关闭当前画布" onClick={() => setHome(true)}><X size={14}/></button>
+        <button title="新建画布" onClick={() => go('newSheet')}><Plus size={16}/></button>
+      </header>
       <GenerationPanel selected={selected} version={board.board.updatedAt} scope={scope} locked={locked}
-        saving={!!saving} brief={() => input.current!.value.trim()}
+        nodes={nodes} pair={library.pair} remember={remember} mac={mac} onBusy={setBusy}
+        roles={tags} tag={(id, role) => setTags({ ...tags, [id]: role })}
+        remove={id => setNodes(rows => rows.map(n => n.id === id ? { ...n, selected: false } : n))}
+        input={input} add={() => choose.current?.click()} saving={!!saving}
+        note={value => commit(() => ({ kind: 'note', text: value, position: center() }))}
         onBoard={next => { latest.current = next; setNodes(cards(next)); }}
         onSamples={async samples => {
           const before = latest.current.blocks.length;
@@ -237,41 +323,72 @@ export function Desk({ initial }: { initial: BoardSnapshot }) {
           setNodes(rows => rows.map(n => ({ ...n, selected: ids.slice(0, 2).includes(n.id) })));
           return ids;
         }}/>
-      <input hidden ref={choose} type="file" accept="image/png,image/jpeg,image/webp" multiple
-        onChange={event => { add([...event.target.files!]); event.target.value = ''; }} />
-      <button className="eyes-primary" onClick={() => choose.current?.click()}><ImagePlus size={16} /> 添加图片</button>
-    </header>
-    <ReactFlow<Card> nodes={nodes} nodeTypes={nodeTypes} onNodesChange={onNodesChange}
-      onInit={api => { flow.current = api; }} onMove={(_, view) => setZoom(Math.round(view.zoom * 100))}
-      onNodeDoubleClick={(_, node) => {
-        if (node.data.thumbnail) return;
-        setEditing(node.id);
-        input.current!.value = node.data.body ?? '';
-        input.current!.focus();
-      }}
-      nodesConnectable={false} deleteKeyCode={null} panOnScroll zoomOnPinch zoomOnScroll={false}
-      minZoom={0.1} maxZoom={4} onNodeDragStop={(_, node, moved) => {
-        const positions = (moved.length ? moved : [node]).map(({ id, position }) => ({ id, position }));
-        commit(() => ({ kind: 'move', positions }));
-      }}>
-      <Background gap={22} size={1} color="#29292d" />
-    </ReactFlow>
-    {!nodes.length && <div className="eyes-empty">拖入或粘贴图片，开始创作</div>}
-    <div className="eyes-view">
-      <button title="适应画布" onClick={() => void flow.current?.fitView({ maxZoom: 1 })}><Focus size={16}/></button>
-      <button onClick={() => void flow.current?.zoomOut()}>−</button>{zoom}%
-      <button onClick={() => void flow.current?.zoomIn()}>＋</button>
-    </div>
-    <div className="eyes-compose">
-      <output aria-live="polite" data-active={running}>
-        {error || <><span>{text}</span>　<small>{progress}</small></>}
-      </output>
-      <input ref={input} maxLength={500} placeholder={editing ? "回车保存文字，Esc 取消" : "输入创意，回车添加笔记，或点「理解 × 执行」…"}
-        onBlur={e => ime.current.end(e.timeStamp)} onCompositionStart={() => ime.current.start()} onCompositionEnd={e => ime.current.end(e.timeStamp)}
-        onKeyDown={e => {
-          if (e.key === 'Escape' && !e.nativeEvent.isComposing) { input.current!.value = ''; setEditing(''); }
-          if (ime.current.submit(e.nativeEvent)) { e.preventDefault(); submit(); } }} />
-      <button className="eyes-primary" title={editing ? '保存文字' : '添加笔记'} onClick={submit}><ArrowUp size={18} /></button>
-    </div>
+      <button ref={exportButton} className="eyes-primary eyes-export" title={'导出 PNG · ' + shortcutLabel('export', mac)}
+        disabled={!nodes.length || busy || !!saving} onClick={() => {
+          if (editing) { document.querySelector<HTMLTextAreaElement>('.eyes-card textarea')?.blur(); }
+          if ('selectedCandidateId' in board.board) toggle('导出');
+          else void savePng('canvas');
+        }}><Download size={15}/>导出</button>
+      {panel === '导出' && <div className="eyes-float eyes-target">
+        <button onClick={() => void savePng('adopted')}>当前选稿 · PNG</button>
+        <button onClick={() => void savePng('canvas')}>整个画布 · PNG</button>
+      </div>}
+      <nav className="eyes-rail">
+        <button onClick={() => toggle('图层')}><Layers size={18}/>图层</button>
+        <button onClick={() => toggle('本地资产')}><Images size={18}/>资产</button>
+        <button title="模板与偏好" onClick={() => toggle('模板与偏好')}><SlidersHorizontal size={18}/>偏好</button>
+        <button title="添加素材" onClick={() => choose.current?.click()}><ImagePlus size={18}/>添加</button>
+        <button title="快捷键" onClick={() => toggle('快捷键')}><Keyboard size={18}/></button>
+      </nav>
+      {panel && panel !== '导出' && <aside className="eyes-float eyes-drawer">
+        <header><b>{panel}</b><button title="关闭" onClick={() => setPanel('')}><X size={15}/></button></header>
+        {panel === '快捷键' ? <Shortcuts mac={mac}/> : panel === '模板与偏好' ? <p>暂无已保存的模板与偏好</p> :
+          <>
+            {panel === '本地资产' ? <button disabled={running || !board.assets.length} onClick={() => {
+              setRunning(true);
+              setError('');
+              setPanel('');
+              void inspect(scope, setText).catch(() => setError('素材检查中断')).finally(() => setRunning(false));
+            }}>检查素材</button> : <button disabled={!nodes.length || !!saving}
+              onClick={() => commit(() => ({ kind: 'contentLock', locked: !locked }))}>{locked ? '解锁全组' : '锁定全组'}</button>}
+            {nodes.filter(n => panel === '图层' || n.data.thumbnail).map(n => <button key={n.id} onClick={() => locate(n.id)}>
+              {n.data.thumbnail ? <img src={n.data.thumbnail} alt=""/> : <Type size={16}/>}{n.data.title}</button>)}
+          </>}
+      </aside>}
+      <Editor.Provider value={editor}>
+        <ReactFlow<Card> nodes={nodes} nodeTypes={nodeTypes} onNodesChange={onNodesChange}
+          onInit={api => { flow.current = api; }} onMove={(_, view) => setZoom(Math.round(view.zoom * 100))}
+          onNodeDoubleClick={(_, node) => {
+            if (node.data.thumbnail) return;
+            setEditing(inlineText(node.id, node.data.body));
+          }}
+          onPaneClick={() => setPanel('')} panOnDrag={pan ? true : [1, 2]} selectionOnDrag={!pan} nodesDraggable={!pan}
+          multiSelectionKeyCode={mac ? 'Meta' : 'Control'} zoomOnDoubleClick={false}
+          nodesConnectable={false} deleteKeyCode={null} panOnScroll zoomOnPinch zoomOnScroll={false}
+          minZoom={0.1} maxZoom={4} onNodeDragStop={(_, node, moved) => {
+            const positions = (moved.length ? moved : [node]).map(({ id, position }) => ({ id, position }));
+            commit(() => ({ kind: 'move', positions }));
+          }}>
+          <Background gap={22} size={1} color="#29292d" />
+        </ReactFlow>
+      </Editor.Provider>
+      {!nodes.length && <div className="eyes-empty"><ImagePlus size={28} strokeWidth={1.2}/>拖入或粘贴图片，开始创作
+        <small>{shortcutLabel('paste', mac)} 粘贴 · T 按钮添加文字</small></div>}
+      <div className="eyes-view">
+        <button title="选择" aria-pressed={!pan} onClick={() => setPan(false)}><MousePointer2 size={16}/></button>
+        <button title="平移" aria-pressed={pan} onClick={() => setPan(true)}><Hand size={16}/></button>
+        <button title="视图归位" onClick={() => void (nodes.length ? flow.current?.fitView({ maxZoom: 1 }) :
+          flow.current?.setViewport({ x: 0, y: 0, zoom: 1 }))}><Focus size={16}/></button>
+        <select aria-label="缩放比例" value={zoom} onChange={e => void flow.current?.zoomTo(Number(e.target.value) / 100)}>
+          {[...new Set([25, 50, 75, 100, 150, 200, 400, zoom])].sort((a,b) => a-b).map(n => <option key={n} value={n}>{n}%</option>)}
+        </select>
+      </div>
+    </section>
+    <output aria-live="polite" data-active={running}>
+      {error || (exported ? <>已导出 PNG · {exported.width} × {exported.height}
+        {bridge?.reveal && <button onClick={() => void bridge.reveal!(exported.name).catch(() => setError('无法显示导出文件'))}>显示文件</button>}</>
+        : text && <><span>{text}</span><small>{progress}</small></>)}
+      {(error || exported || text) && !running && <button title="收起" onClick={() => { setError(''); setExported(undefined); setText(''); }}><X size={14}/></button>}
+    </output>
   </main>;
 }

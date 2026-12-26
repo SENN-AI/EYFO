@@ -1,9 +1,11 @@
+import { exportFolder, exportFile } from './platform/exports';
 import { installEditMenu } from './menu';
 import { setTimeout as delay } from 'node:timers/promises';
 import { connectAuthority } from './session';
+import { writeFileSync } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
 import { publishOnce } from '../server/eyes/atomic-file';
-import { app, BrowserWindow, ipcMain, screen, session, utilityProcess, type UtilityProcess } from 'electron';
+import { app, BrowserWindow, ipcMain, shell, screen, session, utilityProcess, type UtilityProcess } from 'electron';
 import { desktopPaths, hasIsolatedPath, serviceEnvironment, stopService } from './platform';
 import { allowedRoute, projectId, sessionHeader } from '../server/eyes/routes';
 
@@ -38,6 +40,15 @@ async function start() {
     && ['cold', 'measure', 'interaction'].includes(mode) ? mode : undefined;
   const paths = desktopPaths(app.getAppPath(), app.getPath('userData'));
   await mkdir(paths.workspace, { recursive: true, mode: 0o700 });
+  // GUI executables may have no stderr on Windows. Only fixed self-check
+  // stages may leave this process, never renderer data, URLs or exceptions.
+  let stage = 'authority';
+  function markFailure() {
+    if (!selfCheck || !app.commandLine.hasSwitch('user-data-dir')) return;
+    try {
+      writeFileSync(paths.report + '.failure', stage, { flag: 'wx', mode: 0o600 });
+    } catch { /* The original failure must still terminate the test. */ }
+  }
   const worker = utilityProcess.fork(paths.service, [], {
     cwd: paths.workspace, serviceName: 'EYES Local Authority', stdio: 'ignore',
     env: serviceEnvironment(paths.workspace),
@@ -45,10 +56,11 @@ async function start() {
   child = worker;
   worker.once('exit', code => {
     child = undefined;
-    if (!quitting || failed || code !== 0) app.exit(1);
+    if (!quitting || failed || code !== 0) { markFailure(); app.exit(1); }
     else app.quit();
   });
   const authority = await connectAuthority(worker, paths.workspace, quitWithError, selfCheck);
+  stage = 'window';
   stopRotation = authority.stop;
   if (quitting) return authority.stop();
   const { port } = authority;
@@ -118,6 +130,13 @@ async function start() {
     return !quitting && !contents.isDestroyed() && event.sender === contents
       && event.senderFrame === contents.mainFrame && event.senderFrame.url === home;
   }
+  ipcMain.handle('eyes:reveal', async (event, name) => {
+    if (!trusted(event)) throw new Error('Forbidden');
+    const file = exportFile(paths.workspace, name);
+    if (!(await lstat(exportFolder(paths.workspace))).isDirectory() || !(await lstat(file)).isFile()
+      || !trusted(event)) throw new Error('Forbidden');
+    shell.showItemInFolder(file);
+  });
   ipcMain.handle('eyes:version', event => {
     if (!trusted(event)) throw new Error('Forbidden');
     return app.getVersion();
@@ -128,17 +147,27 @@ async function start() {
       if (!trusted(event)) return false;
       // Only compare deadlines acknowledged by the utility. The window
       // must exercise the new session after the original deadline passes.
+      stage = 'rotation';
       const { expiresAt } = await authority.credential();
       await delay(Math.max(0, expiresAt - Date.now()) + 10);
       rotated = (await authority.credential()).expiresAt > expiresAt;
+      stage = 'reconnect';
       return rotated;
     });
-    ipcMain.handleOnce('eyes:checked', async (event, result) => {
-      if (!trusted(event) || !rotated || !Number.isSafeInteger(result) || result < 4) return quitWithError();
+    ipcMain.handleOnce('eyes:checked', async (event, result, failedStep) => {
+      if (!trusted(event) || !rotated || !Number.isSafeInteger(result) || result < 4) {
+        const checks = ['bridge', 'snapshot', 'image', 'asset', 'thumbnail', 'health', 'text',
+          'stream', 'rotate', 'renewed-health', 'renewed-text', 'resubscribe', 'second-image', 'progress'];
+        stage = checks.find(name => name === failedStep) ?? 'sequence';
+        return quitWithError();
+      }
+      stage = 'startup-reads';
       // Require the bundled workbench's own startup requests as well as
       // the independent preload checks. Never persist request URLs or headers.
       for (let i = 0; i < 100 && startupReads.size; i++) await delay(50);
+      if (leaked) stage = 'url-policy';
       if (startupReads.size || leaked) return quitWithError();
+      stage = 'publish';
       const report = Buffer.from(JSON.stringify({
         rotated, ttlMs: authority.ttlMs, streamsReconnected: true, sseSequence: result,
         workbenchReady: true, pid: process.pid, servicePid: worker.pid, port,

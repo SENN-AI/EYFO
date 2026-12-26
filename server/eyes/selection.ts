@@ -1,3 +1,4 @@
+import { roles } from '../../src/eyes/workbench';
 import sharp from 'sharp';
 import { z } from 'zod';
 import type { BoardSnapshot } from '../../src/core/types';
@@ -8,6 +9,7 @@ export type Project = Awaited<ReturnType<typeof openProject>>;
 const int = z.int().nonnegative();
 export const region = z.strictObject({
   id: z.string().min(1).max(80),
+  role: z.enum(roles).optional(),
   crop: z.strictObject({ left: int, top: int, width: int.positive(), height: int.positive() }).optional(),
 });
 export type Region = z.infer<typeof region>;
@@ -19,7 +21,7 @@ export function contentVersion(board: BoardSnapshot) {
 
 export function selected(board: BoardSnapshot, selection: Region[]) {
   if (new Set(selection.map(i => i.id)).size !== selection.length) throw new Error('Duplicate reference');
-  return selection.map(({ id, crop }) => {
+  return selection.map(({ id, crop, role }) => {
     const block = board.blocks.find(b => b.blockId === id && b.type === 'image');
     const asset = board.assets.find(a => a.assetId === block?.data.assetId) as
       (BoardSnapshot['assets'][number] & { sha256?: string }) | undefined;
@@ -27,7 +29,7 @@ export function selected(board: BoardSnapshot, selection: Region[]) {
       || (crop && (crop.left + crop.width > asset.width || crop.top + crop.height > asset.height))) {
       throw new Error('Invalid selection');
     }
-    return { id, assetId: asset.assetId, source: asset.sha256,
+    return { id, role, assetId: asset.assetId, source: asset.sha256,
       crop: crop ?? { left: 0, top: 0, width: asset.width, height: asset.height } };
   });
 }
