@@ -141,12 +141,40 @@ ${trustSource}
 }
 `;
 
+// Check the compiler scratch location before trusting any assembly bytes.
+// This bootstrap cannot rely on the helper it is about to build.
+const checkBuildRoot = `
+$ErrorActionPreference = 'Stop'
+$trusted = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value,
+  'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$dir = [IO.DirectoryInfo]::new($env:LOCALAPPDATA)
+if ($dir.FullName -ne [Environment]::GetFolderPath('LocalApplicationData')) { exit 1 }
+while ($null -ne $dir) {
+  if (($dir.Attributes -band 1024) -ne 0) { exit 1 }
+  $sd = [Security.AccessControl.RawSecurityDescriptor]::new($dir.GetAccessControl().GetSecurityDescriptorBinaryForm(), 0)
+  if ($trusted -notcontains $sd.Owner.Value -or $null -eq $sd.DiscretionaryAcl) { exit 1 }
+  $writes = 0x500D0156
+  if ($null -eq $dir.Parent) { $writes = 0x500D0152 }
+  foreach ($rule in $sd.DiscretionaryAcl) {
+    if (($rule.AceFlags -band 8) -and $dir.FullName -ne $env:LOCALAPPDATA) { continue }
+    if ($rule.AceQualifier -ne 'AccessDenied' -and ($rule.AccessMask -band $writes) -and
+        $trusted -notcontains $rule.SecurityIdentifier.Value) { exit 1 }
+  }
+  $dir = $dir.Parent
+}
+exit 0
+`;
+
 // Build once per service, never run a file from a shared temp directory.
 // Keep the resulting assembly only in memory, including across CLI launches.
 let assembly: string | undefined;
-function compile(root: string, profile: string, env: NodeJS.ProcessEnv) {
+function compile(root: string, loader: string, env: NodeJS.ProcessEnv) {
   if (assembly) return assembly;
-  const dir = mkdtempSync(join(profile, 'AppData', 'Local', 'eyes-build-'));
+  const check = spawnSync(loader, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', checkBuildRoot], {
+    cwd: join(root, 'System32'), shell: false, windowsHide: true, stdio: 'ignore', timeout: 15000, env,
+  });
+  if (check.status !== 0) throw new Error('Untrusted Windows build directory');
+  const dir = mkdtempSync(join(env.LOCALAPPDATA!, 'eyes-build-'));
   try {
     const source = join(dir, 'host.cs');
     const output = join(dir, 'host.dll');
@@ -154,7 +182,7 @@ function compile(root: string, profile: string, env: NodeJS.ProcessEnv) {
     const compiler = join(root, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
     const result = spawnSync(compiler, ['/nologo', '/optimize+', '/target:library', '/platform:x64',
       '/reference:System.Web.Extensions.dll', '/out:' + output, source], {
-      cwd: dir, shell: false, windowsHide: true, encoding: 'utf8', timeout: 15000, env,
+      cwd: dir, shell: false, windowsHide: true, encoding: 'utf8', timeout: 15000, env: { ...env, TEMP: dir, TMP: dir },
     });
     if (result.status !== 0) {
       const detail = result.stdout?.match(/CS[0-9]{4}/)?.[0] ?? (result.error as NodeJS.ErrnoException)?.code;
@@ -181,12 +209,13 @@ export function supervisor(request: object) {
     LOCALAPPDATA: local, APPDATA: join(profile, 'AppData', 'Roaming'), SystemDrive: root.slice(0, 2),
     PSModulePath: join(system, 'WindowsPowerShell', 'v1.0', 'Modules'),
   };
+  const loader = join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   return {
-    file: join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    file: loader,
     args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', bootstrap],
     options: {
       shell: false, windowsHide: true, cwd: system,
-      env: { ...env, EYES_HOST: compile(root, profile, env), EYES_META: JSON.stringify(request) },
+      env: { ...env, EYES_HOST: compile(root, loader, env), EYES_META: JSON.stringify(request) },
     },
   };
 }

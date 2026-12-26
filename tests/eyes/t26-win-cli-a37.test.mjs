@@ -197,8 +197,10 @@ test('A38 remote submission canceled without receipt stays pending_verification'
     prompt: 'offline', images: [], transparent: false, cost: 'unknown',
   })
   assert.deepEqual(events, ['entered', 'submitted', 'abort', 'lookup'])
-  assert.deepEqual(result, { status: 'pending_verification', reason: 'remote_unknown' })
+  // AgentHub.finish records the reason in the ledger, not the public result.
+  assert.deepEqual(result, { status: 'pending_verification' })
   const receipts = (await readFile(join(store.root, 'receipts.v1.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
   assert.deepEqual(receipts.map(r => r.status), ['submitted', 'pending_verification'])
-  assert.equal(receipts[1].reason, 'remote_unknown')
+  assert.deepEqual(receipts.map(r => r.reason), ['authorized', 'remote_unknown'])
+  assert.equal(receipts[0].task, receipts[1].task)
 })
