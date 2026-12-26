@@ -25,16 +25,22 @@ export class StorageFull extends Error {
   constructor() { super('空间不足，写入失败。请释放空间后重试。'); }
 }
 
+class PublicationPending extends Error {
+  constructor() { super('版本发布待核实，已暂停写入。请重开画板核对，若仍为只读，请检查上一版与当前稿。'); }
+}
+
 export function operationError(error: unknown, fallback: string) {
-  return error instanceof StorageFull ? error.message : fallback;
+  return error instanceof StorageFull || error instanceof PublicationPending ? error.message : fallback;
 }
 
 export async function post(route: string, payload: object) {
   const response = await fetch('/api/eyes/' + route, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
   });
-  if (response.status === 507 && (await response.json().catch(() => null))?.code === 'ENOSPC') {
-    throw new StorageFull();
+  if (response.status === 507 || response.status === 503) {
+    const code = (await response.json().catch(() => null))?.code;
+    if (response.status === 507 && code === 'ENOSPC') throw new StorageFull();
+    if (response.status === 503 && code === 'publication_pending') throw new PublicationPending();
   }
   if (!response.ok) throw new Error(route === 'generation'
     ? '当前操作不可用，请核对选区、登录、能力验证和画板版本' : '操作失败，请检查素材、画布版本与锁定状态');

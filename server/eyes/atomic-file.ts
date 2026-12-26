@@ -63,16 +63,39 @@ export async function readPublished(file: string, expected?: BigIntStats, conten
   return final.bytes;
 }
 
+// A competing gallery reader may already have finished the same recovery.
+// Never remove a different record that took the same path.
+export async function finishRegistration(path: string, expected: Buffer) {
+  const marker = await inspectPublished(path).catch(error => {
+    if (!missing(error)) throw error;
+  });
+  if (!marker) return;
+  if (marker.stage || !marker.bytes.equals(expected)) throw invalid();
+  removeOwned(path, marker.owner);
+}
+
 export class PublicationPending extends Error {
   constructor() { super('publication requires reconciliation'); }
 }
 
 const journal = (file: string) => join(dirname(file), '.' + basename(file) + '.pending');
-const proof = (owner: BigIntStats, data: Buffer, stage: string, pid: number) => Buffer.from(JSON.stringify({
-  pid, stage, dev: String(owner.dev), ino: String(owner.ino), sha256: createHash('sha256').update(data).digest('hex'),
+type Baseline = { name: string; revision: number; sha256: string };
+const digest = (data: Buffer) => createHash('sha256').update(data).digest('hex');
+const proof = (owner: BigIntStats, data: Buffer, stage: string, pid: number, previous: Baseline) => Buffer.from(JSON.stringify({
+  pid, stage, dev: String(owner.dev), ino: String(owner.ino), sha256: digest(data), previous,
 }));
 
 type Inspection = Awaited<ReturnType<typeof inspectPublished>>;
+
+// Derive the predecessor from the destination. A journal cannot choose
+// another file or redirect the baseline check outside this board directory.
+async function checkPrevious(file: string, previous: Baseline) {
+  const revision = Number(/^board-(\d{10})\.json$/.exec(basename(file))?.[1]) - 1;
+  const name = revision === 0 ? 'snapshot.json' : 'board-' + String(revision).padStart(10, '0') + '.json';
+  if (revision < 0 || previous?.revision !== revision || previous.name !== name) throw new PublicationPending();
+  const source = await inspectPublished(join(dirname(file), name)).catch(() => { throw new PublicationPending(); });
+  if (source.stage || digest(source.bytes) !== previous.sha256) throw new PublicationPending();
+}
 
 async function pendingBoard(file: string) {
   const record = await inspectPublished(journal(file)).catch(error => {
@@ -81,13 +104,15 @@ async function pendingBoard(file: string) {
   if (!record) return;
   let fields;
   try { fields = JSON.parse(record.bytes.toString()); } catch { throw new PublicationPending(); }
-  const { pid, stage } = fields ?? {};
+  const { pid, stage, previous } = fields ?? {};
   const prefix = '.' + basename(file) + '.';
   if (record.stage || typeof stage !== 'string' || !stage.startsWith(prefix) || !uuid.test(stage.slice(prefix.length))
     || !Number.isSafeInteger(pid) || pid < 1) throw new PublicationPending();
+  await checkPrevious(file, previous);
   return {
+    checkPrevious: () => checkPrevious(file, previous),
     pid, stage: join(dirname(file), stage), owner: record.owner,
-    matches: (item: Inspection) => record.bytes.equals(proof(item.owner, item.bytes, stage, pid)),
+    matches: (item: Inspection) => record.bytes.equals(proof(item.owner, item.bytes, stage, pid, previous)),
   };
 }
 
@@ -99,6 +124,7 @@ async function reclaimInterruptedWrite(file: string, processExists: (pid: number
   if (processExists(pending.pid)) throw new Error('busy board');
   const staged = await inspectPublished(pending.stage);
   if (staged.stage || !pending.matches(staged) || lstatSync(file, { throwIfNoEntry: false })) throw new PublicationPending();
+  await pending.checkPrevious();
   removeOwned(journal(file), pending.owner);
   removeOwned(pending.stage, staged.owner);
 }
@@ -113,8 +139,12 @@ export async function checkBoardPublication(file: string, inspected: Inspection)
   return async (verifyAssets: () => Promise<void>) => {
     try {
       if (pending || inspected.stage) await verifyAssets();
+      await pending?.checkPrevious();
       await readPublished(file, inspected.owner, inspected.bytes);
-      if (pending) removeOwned(journal(file), pending.owner);
+      if (pending) {
+        await pending.checkPrevious();
+        removeOwned(journal(file), pending.owner);
+      }
     } catch (error) {
       if (pending) throw new PublicationPending();
       throw error;
@@ -143,7 +173,7 @@ async function stageFile(file: string, bytes: Buffer) {
 // Publish without replacing a concurrent winner. A board is the only pointer
 // to a new official version, so reserve its reconciliation record before link.
 export async function publishOnce(file: string, bytes: Buffer, canPublish?: () => boolean,
-  board?: { verifyInputs(): Promise<void>; processExists(pid: number): boolean }): Promise<Buffer> {
+  board?: { previous: Baseline; verifyInputs(): Promise<void>; processExists(pid: number): boolean }): Promise<Buffer> {
   if (board) {
     if (lstatSync(file, { throwIfNoEntry: false })) throw new Error('stale version');
     await reclaimInterruptedWrite(file, board.processExists);
@@ -156,7 +186,7 @@ export async function publishOnce(file: string, bytes: Buffer, canPublish?: () =
   let pending: BigIntStats | undefined;
   let linked = false;
   try {
-    if (board) pending = await stageFile(journal(file), proof(owner, bytes, basename(staged), process.pid));
+    if (board) pending = await stageFile(journal(file), proof(owner, bytes, basename(staged), process.pid, board.previous));
     await board?.verifyInputs();
     const current = await lstat(staged, { bigint: true });
     if (!same(current, owner) || current.nlink !== 1n || (canPublish && !canPublish())) throw new Error('stale version');
@@ -167,13 +197,14 @@ export async function publishOnce(file: string, bytes: Buffer, canPublish?: () =
       if (board || (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       return await readPublished(file);
     }
-    if (!pending) return await readPublished(file, owner, bytes);
+    if (!pending || !board) return await readPublished(file, owner, bytes);
     // A transient cleanup failure can only commit after a fresh read proves
     // the linked head and its assets. Otherwise keep the receipt for restart.
     const receipt = pending;
     const finish = async () => {
-      await board?.verifyInputs();
+      await board.verifyInputs();
       const stored = await readPublished(file, owner, bytes);
+      await checkPrevious(file, board.previous);
       removeOwned(journal(file), receipt);
       return stored;
     };

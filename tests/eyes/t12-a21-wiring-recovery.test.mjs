@@ -1170,3 +1170,177 @@ test('P1 | adopted export checks the pinned image even if a different valid asse
   assert.equal(response.status, 403)
   assert.ok(!(await readdir(f.workspace)).includes('exports'))
 })
+
+test('P1 | a valid replacement of the previous board during link must remain quarantined across reopens', async t => {
+  const f = await fixture(t)
+  const before = await f.snapshot()
+  const previous = join(f.boardRoot, 'board-0000000001.json')
+  const head = join(f.boardRoot, 'board-0000000002.json')
+  const journal = join(f.boardRoot, '.board-0000000002.json.pending')
+  const originalBytes = await readFile(previous)
+  const changed = structuredClone(before)
+  changed.blocks[0].data.title = '外部合法修改'
+  const changedBytes = Buffer.from(JSON.stringify(changed))
+  const link = fs.link
+  const entered = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  let request
+  try {
+    fs.link = async (from, to) => {
+      if (to === head) {
+        entered.resolve()
+        await resume.promise
+      }
+      await link(from, to)
+    }
+    syncBuiltinESMExports()
+    request = f.raw(canvas, { action: note, version: before.board.updatedAt })
+    await Promise.race([entered.promise, request.then(() => { throw Error('link not reached') })])
+    await writeFile(previous, changedBytes)
+  } finally {
+    resume.resolve()
+    fs.link = link
+    syncBuiltinESMExports()
+  }
+  await denied(request, 'publication_pending', 503)
+  const entries = (await readdir(f.boardRoot)).sort()
+  const pending = await readFile(journal)
+  const bytes = await readFile(head)
+  const peer = await fs.lstat(head, { bigint: true })
+  assert.equal(peer.nlink, 2n)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await f.restart(true)
+    assert.deepEqual(await f.snapshot(), { readOnly: true, offline: true, code: 'publication_pending' })
+    await denied(f.raw(canvas, { action: note, version: before.board.updatedAt }), 'publication_pending')
+    assert.deepEqual(await readFile(previous), changedBytes)
+    assert.deepEqual(await readFile(head), bytes)
+    assert.deepEqual(await readFile(journal), pending)
+    assert.deepEqual((await readdir(f.boardRoot)).sort(), entries)
+    assert.equal((await fs.lstat(head, { bigint: true })).ctimeNs, peer.ctimeNs)
+  }
+  assert.deepEqual(JSON.parse(pending).previous, { name: 'board-0000000001.json', revision: 1, sha256: digest(originalBytes) })
+  await writeFile(previous, originalBytes)
+  await f.restart(true)
+  assert.deepEqual(await f.snapshot(), JSON.parse(bytes))
+  assert.ok(!(await readdir(f.boardRoot)).some(name => name.endsWith('.pending') || name.endsWith('.tmp')))
+})
+
+test('P2 | interrupted candidate PNG cleanup recovers exactly one retained result without another model turn', async t => {
+  const f = await fixture(t)
+  const originalBoard = await f.snapshot()
+  const offer = await f.prepare()
+  const response = await blockCleanup(f.boardRoot, /\.candidate-.*\.png\..*\.tmp$/, () =>
+    f.raw(generation, { operation: 'confirm', approval: offer.approval }))
+  assert.equal(response.ok, false)
+  const [{ slot, status }] = await f.command('results')
+  assert.equal(status, 'retained')
+  const image = join(f.boardRoot, 'candidate-' + slot + '.png')
+  assert.equal((await fs.lstat(image)).nlink, 2)
+  const ledger = new BillingLedger(f.root, [f.workspace])
+  assert.equal(ledger.inspect(offer.requestId).status, 'completed')
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await f.restart(true)
+    const records = await f.command('status')
+    assert.deepEqual(records.candidates.map(c => [c.id, c.hash, c.adopted]), [[slot, digest(output), false]])
+    assert.deepEqual(records.adoptable, [])
+    const response = await f.raw('/api/eyes/candidate/' + slot + '.png')
+    assert.equal(response.status, 200)
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), output)
+    await denied(f.raw(generation, { operation: 'adopt', id: slot, version: await f.version() }), 'stale_version')
+    assert.deepEqual(await f.snapshot(), originalBoard)
+    assert.equal((await fs.lstat(image)).nlink, 1)
+    assert.ok(!(await readdir(f.boardRoot)).some(name => name.endsWith('.pending') || name.endsWith('.tmp')))
+  }
+  assert.deepEqual(f.calls, ['analyze', 'create'])
+})
+
+test('P2 | a changed registration receipt or mismatched PNG cannot finish registration', async t => {
+  const f = await fixture(t)
+  const offer = await f.prepare()
+  const response = await blockCleanup(f.boardRoot, /\.candidate-.*\.png\..*\.tmp$/, () =>
+    f.raw(generation, { operation: 'confirm', approval: offer.approval }))
+  assert.equal(response.ok, false)
+  const [{ slot }] = await f.command('results')
+  const base = join(f.boardRoot, 'candidate-' + slot)
+  const marker = await readFile(base + '.pending')
+  const changed = JSON.parse(marker)
+  changed.entry.width++
+  const names = (await readdir(f.boardRoot)).sort()
+  for (const [receipt, image] of [[JSON.stringify(changed), output], [marker, original]]) {
+    await writeFile(base + '.pending', receipt)
+    await writeFile(base + '.png', image)
+    await f.restart(true)
+    assert.deepEqual((await f.command('status')).candidates, [])
+    assert.equal((await f.raw('/api/eyes/candidate/' + slot + '.png')).status, 403)
+    assert.deepEqual((await readdir(f.boardRoot)).sort(), names)
+    assert.equal((await fs.lstat(base + '.png')).nlink, 2)
+  }
+  assert.deepEqual(f.calls, ['analyze', 'create'])
+})
+
+test('P2 | a replaced adopted image or pair cannot be listed as adopted or served', async t => {
+  const f = await fixture(t)
+  await f.confirm(await f.prepare())
+  const [{ slot }] = await f.command('results')
+  await f.command('adopt', { id: slot, version: await f.version() })
+  const url = '/api/eyes/candidate/' + slot + '.png'
+  const json = join(f.boardRoot, 'candidate-' + slot + '.json')
+  const image = join(f.boardRoot, 'candidate-' + slot + '.png')
+  const saved = await readFile(json)
+  assert.equal((await f.command('status')).candidates[0].adopted, true)
+  await writeFile(image, original)
+  for (const both of [false, true]) {
+    if (both) {
+      await writeFile(json, JSON.stringify({ ...JSON.parse(saved), hash: digest(original), reviewInput: digest(original) }))
+      await f.restart(true)
+    }
+    assert.deepEqual((await f.command('status')).candidates, [])
+    assert.equal((await f.raw(url)).status, 403)
+  }
+  await writeFile(image, output)
+  await writeFile(json, saved)
+  assert.equal((await f.command('status')).candidates[0].adopted, true)
+  assert.deepEqual(Buffer.from(await (await f.raw(url)).arrayBuffer()), output)
+})
+
+test('P2 | only 503 publication_pending displays fixed reopen and read-only reconciliation guidance', async t => {
+  const message = '版本发布待核实，已暂停写入。请重开画板核对，若仍为只读，请检查上一版与当前稿。'
+  for (const [status, code] of [[503, 'publication_pending'], [503, 'other'], [403, 'publication_pending']]) {
+    const stub = t.mock.method(globalThis, 'fetch', async () => Response.json({ code, error: apiKey }, { status }))
+    for (const route of ['canvas', 'generation', 'library']) {
+      await assert.rejects(post(route, {}), error => {
+        assert.ok(!error.message.includes(apiKey))
+        if (status === 503 && code === 'publication_pending') {
+          assert.equal(error.message, message)
+          assert.equal(operationError(error, '切换失败'), message)
+        } else {
+          assert.notEqual(error.message, message)
+          assert.equal(operationError(error, '切换失败'), '切换失败')
+        }
+        return true
+      })
+    }
+    stub.mock.restore()
+  }
+})
+
+test('P2 | a legacy board without an adopted digest only exposes its official canvas', async t => {
+  const f = await fixture(t)
+  await f.confirm(await f.prepare())
+  const [{ slot }] = await f.command('results')
+  const saved = await f.command('adopt', { id: slot, version: await f.version() })
+  delete saved.board.selectedCandidateSha256
+  await writeFile(join(f.boardRoot, 'board-0000000002.json'), JSON.stringify(saved))
+  const base = join(f.boardRoot, 'candidate-' + slot)
+  const entry = JSON.parse(await readFile(base + '.json', 'utf8'))
+  await writeFile(base + '.json', JSON.stringify({ ...entry, hash: digest(original), reviewInput: digest(original) }))
+  await writeFile(base + '.png', original)
+  await f.restart(true)
+  assert.deepEqual((await f.command('status')).candidates, [])
+  assert.equal((await f.raw('/api/eyes/candidate/' + slot + '.png')).status, 403)
+  const version = await f.version()
+  assert.equal((await f.raw('/api/eyes/export', { target: 'adopted', version })).status, 403)
+  const exported = await f.call('/api/eyes/export', { target: 'canvas', version })
+  await sharp(join(f.workspace, 'exports', exported.name)).raw().toBuffer()
+  assert.deepEqual(await readFile(join(f.boardRoot, saved.assets.at(-1).storageKey)), output)
+})

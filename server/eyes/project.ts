@@ -9,7 +9,7 @@ import { renderBoardThumbnail } from '../board-thumbnail-service';
 import { publishExecutionEvent } from '../execution-events';
 import { assetPath, boardId, executionId, projectId } from './routes';
 import type { BoardSnapshot } from '../../src/core/types';
-import { dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { edit, type Edit } from '../../src/eyes/commands';
 
@@ -247,7 +247,9 @@ export async function openProject(workspace: string) {
         await verifyAssets(next);
         if (!(await readPublished(currentPath())).equals(head)) throw new Error('stale version');
       };
-      if (!active() || !(await publishOnce(revisionPath(revision + 1), bytes, active, { verifyInputs, processExists })).equals(bytes)) {
+      const baseline = { name: basename(currentPath()), revision, sha256: digest(head) };
+      const publication = { previous: baseline, verifyInputs, processExists };
+      if (!active() || !(await publishOnce(revisionPath(revision + 1), bytes, active, publication)).equals(bytes)) {
         throw new Error('stale version');
       }
       if (action.kind === 'contentLock' || 'adoption' in action) {
