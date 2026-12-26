@@ -145,24 +145,29 @@ ${trustSource}
 // This bootstrap cannot rely on the helper it is about to build.
 const checkBuildRoot = `
 $ErrorActionPreference = 'Stop'
-$trusted = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value,
-  'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
-$dir = [IO.DirectoryInfo]::new($env:LOCALAPPDATA)
-if ($dir.FullName -ne [Environment]::GetFolderPath('LocalApplicationData')) { exit 1 }
-while ($null -ne $dir) {
-  if (($dir.Attributes -band 1024) -ne 0) { exit 1 }
-  $sd = [Security.AccessControl.RawSecurityDescriptor]::new($dir.GetAccessControl().GetSecurityDescriptorBinaryForm(), 0)
-  if ($trusted -notcontains $sd.Owner.Value -or $null -eq $sd.DiscretionaryAcl) { exit 1 }
-  $writes = 0x500D0156
-  if ($null -eq $dir.Parent) { $writes = 0x500D0152 }
-  foreach ($rule in $sd.DiscretionaryAcl) {
-    if (($rule.AceFlags -band 8) -and $dir.FullName -ne $env:LOCALAPPDATA) { continue }
-    if ($rule.AceQualifier -ne 'AccessDenied' -and ($rule.AccessMask -band $writes) -and
-        $trusted -notcontains $rule.SecurityIdentifier.Value) { exit 1 }
+try {
+  $trusted = @([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value,
+    'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+  $dir = [System.IO.DirectoryInfo]::new($env:EYES_SCRATCH)
+  if ($dir.Parent.FullName -ne [Environment]::GetFolderPath('LocalApplicationData')) { exit 11 }
+  while ($null -ne $dir) {
+    if (([int]$dir.Attributes -band 1024) -ne 0) { exit 12 }
+    $acl = [System.IO.Directory]::GetAccessControl($dir.FullName)
+    $sd = [System.Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+    if ($trusted -notcontains $sd.Owner.Value -or $null -eq $sd.DiscretionaryAcl) { exit 13 }
+    $writes = 0x500D0156
+    if ($null -eq $dir.Parent) { $writes = 0x500D0152 }
+    foreach ($rule in $sd.DiscretionaryAcl) {
+      if ([int]$rule.AceFlags -band 8) { continue }
+      if ([int]$rule.AceQualifier -ne 1 -and ($rule.AccessMask -band $writes) -and $trusted -notcontains $rule.SecurityIdentifier.Value) { exit 14 }
+    }
+    $dir = $dir.Parent
   }
-  $dir = $dir.Parent
+  exit 0
+} catch {
+  [Console]::Error.Write($_.Exception.GetBaseException().GetType().Name + '/' + $_.InvocationInfo.ScriptLineNumber)
+  exit 15
 }
-exit 0
 `;
 
 // Build once per service, never run a file from a shared temp directory.
@@ -170,12 +175,16 @@ exit 0
 let assembly: string | undefined;
 function compile(root: string, loader: string, env: NodeJS.ProcessEnv) {
   if (assembly) return assembly;
-  const check = spawnSync(loader, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', checkBuildRoot], {
-    cwd: join(root, 'System32'), shell: false, windowsHide: true, stdio: 'ignore', timeout: 15000, env,
-  });
-  if (check.status !== 0) throw new Error('Untrusted Windows build directory');
   const dir = mkdtempSync(join(env.LOCALAPPDATA!, 'eyes-build-'));
   try {
+    const check = spawnSync(loader, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', checkBuildRoot], {
+      cwd: join(root, 'System32'), shell: false, windowsHide: true, encoding: 'utf8', timeout: 15000,
+      env: { ...env, EYES_SCRATCH: dir },
+    });
+    if (check.status !== 0) {
+      const stage = check.stderr?.match(/^[a-zA-Z]+Exception\/\d+/)?.[0] ?? '';
+      throw new Error('Untrusted Windows build directory ' + check.status + ' ' + stage);
+    }
     const source = join(dir, 'host.cs');
     const output = join(dir, 'host.dll');
     writeFileSync(source, program, { flag: 'wx' });
