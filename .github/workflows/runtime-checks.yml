@@ -31,15 +31,10 @@ jobs:
   compatibility:
     name: Compatibility Node ${{ matrix.node-version }}
     runs-on: ubuntu-latest
-    continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - node-version: 22.22.0
-            experimental: false
-          - node-version: 26
-            experimental: true
+        node-version: ['22.22.0', '26']
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
