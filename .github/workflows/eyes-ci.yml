@@ -84,4 +84,20 @@ jobs:
           RETAKE_WORKSPACE_DIR: .retake-test
       - run: npm run plugin:package:test
       - run: npm run declarative-package-v0:test
-      # T25: append Windows x64 packaging and bundled-runtime self-check here.
+      - name: T25 packaged Windows self-check and cross-platform A08
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            npm run desktop:package:win
+            npm run eyes:t25:test | tee t25-check.log
+          else
+            npm run eyes:a08:test | tee t25-check.log
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: t25-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            t25-check.log
+            out/EYES-win32-x64/
+          if-no-files-found: error
+          retention-days: 7

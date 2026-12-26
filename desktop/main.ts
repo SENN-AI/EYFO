@@ -1,7 +1,7 @@
 import { installEditMenu } from './menu';
 import { setTimeout as delay } from 'node:timers/promises';
 import { connectAuthority } from './session';
-import { mkdir } from 'node:fs/promises';
+import { lstat, mkdir } from 'node:fs/promises';
 import { publishOnce } from '../server/eyes/atomic-file';
 import { app, BrowserWindow, ipcMain, screen, session, utilityProcess, type UtilityProcess } from 'electron';
 import { desktopPaths, hasIsolatedPath, serviceEnvironment, stopService } from './platform';
@@ -145,7 +145,20 @@ async function start() {
         platform: process.platform, arch: process.arch, node: process.versions.node,
         electron: process.versions.electron, isolatedPath: hasIsolatedPath(),
       }));
-      if (!(await publishOnce(paths.report, report)).equals(report)) quitWithError();
+      if (!(await publishOnce(paths.report, report)).equals(report)) return quitWithError();
+      // SIGTERM terminates the process abruptly on Windows. Exercise the same
+      // before-quit path as a user quit, only in the isolated self-check.
+      if (app.commandLine.hasSwitch('eyes-quit-on-request') && app.commandLine.hasSwitch('user-data-dir')) {
+        for (let i = 0; i < 1200 && !quitting; i++) {
+          try {
+            if ((await lstat(paths.quitRequest)).isFile()) return app.quit();
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return quitWithError();
+          }
+          await delay(25);
+        }
+        if (!quitting) quitWithError();
+      }
     });
   }
   if (probe) {

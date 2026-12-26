@@ -6,7 +6,7 @@ export const assetPath = `/api/local/assets/${projectId}/${executionId}/preview.
 export const thumbnailPath = `/api/local/boards/${projectId}/${boardId}/thumbnail.webp`;
 
 const reads = new Set([
-  '/api/local/health', '/api/local/package-development', '/api/local/package-registry/bootstrap',
+  '/api/eyes/candidates', '/api/local/health', '/api/local/package-development', '/api/local/package-registry/bootstrap',
   '/api/local/settings/execution', '/api/local/workflow-authoring', '/api/local/package-lifecycle/updates',
   '/api/local/plugin-foundation/profile', '/api/local/plugin-foundation/experience',
   '/api/local/plugin-foundation/settings', '/api/local/workspace', '/api/local/snapshot',
@@ -33,6 +33,7 @@ export function allowedRoute(method: string, url: URL): boolean {
   }
   if (method !== 'GET') return false;
   if (/^\/api\/local\/assets\/proj_eyes\/img_[0-9a-f]{32}\/thumb\.webp$/.test(pathname)) return !url.search;
+  if (/^\/api\/eyes\/candidates\/[a-f0-9-]{36}\.png$/.test(pathname)) return !url.search;
   if (reads.has(pathname)) return true;
   return !url.search && staticType(pathname) !== undefined;
 }

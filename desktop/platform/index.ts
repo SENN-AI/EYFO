@@ -16,6 +16,7 @@ export function desktopPaths(appRoot: string, userData: string) {
     service: path.join(appRoot, 'dist-electron', 'service.cjs'),
     preload: path.join(appRoot, 'dist-electron', 'preload.cjs'),
     report: path.join(userData, 'image-check.json'),
+    quitRequest: path.join(userData, 'self-check.quit'),
   };
 }
 
@@ -40,7 +41,10 @@ export function rendererFile(pathname: string) {
 export function serviceEnvironment(workspace: string): NodeJS.ProcessEnv {
   // In particular, do not inherit API keys, NODE_OPTIONS or CLI settings.
   const env: NodeJS.ProcessEnv = { EYES_WORKSPACE_ROOT: workspace };
-  if (process.platform === 'win32') env.SystemRoot = process.env.SystemRoot;
+  if (process.platform === 'win32') {
+    env.SystemRoot = process.env.SystemRoot;
+    env.PATH = systemPath();
+  }
   return env;
 }
 
@@ -56,12 +60,25 @@ export function parentAlive(pid: number): boolean {
 
 // Retain the Electron process handle. Never kill by executable name.
 export function stopService(child: UtilityProcess) {
-  child.postMessage({ type: 'stop' });
   const deadline = setTimeout(() => child.kill(), 1500);
   child.once('exit', () => clearTimeout(deadline));
+  try {
+    child.postMessage({ type: 'stop' });
+  } catch {
+    // IPC may already be disconnected. Keep the deadline armed until exit.
+    child.kill();
+  }
+}
+
+function systemPath() {
+  const root = process.env.SystemRoot;
+  if (!root || !path.isAbsolute(root)) throw new Error('missing Windows system directory');
+  return path.join(root, 'System32');
 }
 
 export function hasIsolatedPath() {
+  if (process.env.NODE_PATH || process.env.NODE_OPTIONS) return false;
+  if (process.platform === 'win32') return process.env.PATH?.toLowerCase() === systemPath().toLowerCase();
   return process.platform === 'darwin' && process.env.PATH === '/usr/bin:/bin';
 }
 
