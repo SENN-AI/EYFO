@@ -178,7 +178,8 @@
     "desktop:package:win": "electron-forge package --platform=win32 --arch=x64",
     "eyes:t07:test": "tsc -p desktop && node --import tsx --test tests/eyes/t07-layer-switching.test.mjs",
     "eyes:t08:test": "tsc -p desktop && node --import tsx --test tests/eyes/t08-authority-a12-a13.test.mjs tests/eyes/t08-concurrency-a18.test.mjs tests/eyes/t08-recovery-billing-a19-a20.test.mjs",
-    "eyes:t09:test": "tsc -p desktop && node --import tsx --test tests/eyes/t09-templates-prefs-a17.test.mjs"
+    "eyes:t09:test": "tsc -p desktop && node --import tsx --test tests/eyes/t09-templates-prefs-a17.test.mjs",
+    "eyes:t28:engine:test": "node --import tsx --test tests/eyes/t28-a42-a44.test.mjs"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.16",
