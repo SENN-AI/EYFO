@@ -104,7 +104,7 @@ for (const fault of ['timeout', 'supervisor SIGKILL']) {
   test('A38 ' + fault + ' closes Job without killing unrelated process', { timeout: 30000 }, async t => {
     const { root, project, owner, exe, other, stop } = await fixture(t)
     try {
-      const entry = windowsCliResolver.resolve('agy', [project], exe)
+      const entry = await windowsCliResolver.resolve('agy', [project], exe)
       const start = performance.now()
       const task = entry.start(owner, 'fault', taskLaunch(root, 'fault', child, fault === 'timeout' ? 6000 : 30000))
       const ids = await tree(root, 'fault')
@@ -119,3 +119,44 @@ for (const fault of ['timeout', 'supervisor SIGKILL']) {
     } finally { await owner.close(); await stop() }
   })
 }
+
+for (const mode of ['cancel', 'SIGKILL']) {
+  test('A38 cold compilation ' + mode + ' reclaims service, compiler and loader', { timeout: 30000 }, async t => {
+    const { root, other, stop } = await fixture(t)
+    const host = fork(new URL('t26-build-host.mjs', import.meta.url), [root], {
+      execArgv: ['--import', 'tsx'], env: { ...process.env, EYES_WORKSPACE_ROOT: join(root, 'workspace') },
+    })
+    const exit = once(host, 'exit')
+    try {
+      const [{ loader, compiler, port, dir }] = await Promise.race([
+        once(host, 'message'), exit.then(() => { throw new Error('Build host exited early') }),
+      ])
+      assert.ok([host.pid, loader, compiler, other.pid].every(processExists))
+      const start = performance.now()
+      if (mode === 'cancel') host.send('cancel')
+      else assert.ok(host.kill('SIGKILL'))
+      const [serviceMs, treeMs] = await Promise.all([
+        until(start, 3000, () => !processExists(host.pid) && released(port)),
+        until(start, 5000, () => dead([loader, compiler])),
+      ])
+      assert.deepEqual(await exit, mode === 'cancel' ? [0, null] : [null, 'SIGKILL'])
+      await assert.rejects(readFile(dir), { code: 'ENOENT' })
+      assert.ok(processExists(other.pid) && other.exitCode === null)
+      t.diagnostic(JSON.stringify({ build: mode, serviceMs, treeMs, unrelatedAlive: true }))
+    } finally { host.kill('SIGKILL'); await exit; await stop() }
+  })
+}
+
+test('A38 cancellation immediately after start is bounded and idempotent', async t => {
+  const { root, project, exe, other, owner, stop } = await fixture(t)
+  try {
+    const entry = await windowsCliResolver.resolve('agy', [project], exe)
+    const start = performance.now()
+    const task = entry.start(owner, 'early', taskLaunch(root, 'early', child))
+    await Promise.all([owner.cancel('early'), owner.cancel('early'), owner.close()])
+    assert.equal(await task.done, 'canceled')
+    const treeMs = await until(start, 5000, () => !processExists(task.pgid))
+    assert.ok(processExists(other.pid))
+    t.diagnostic(JSON.stringify({ startup: 'cancel', treeMs, unrelatedAlive: true }))
+  } finally { await owner.close(); await stop() }
+})

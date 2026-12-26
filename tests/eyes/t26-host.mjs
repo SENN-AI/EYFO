@@ -8,7 +8,7 @@ const [root, project, exe, child] = process.argv.slice(2)
 process.on('disconnect', () => process.exit(1))
 const service = await startAuthority(join(root, 'workspace'), randomBytes(32).toString('hex'))
 const { owner, resolver } = createCliPlatform()
-const entry = resolver.resolve('agy', [project], exe)
+const entry = await resolver.resolve('agy', [project], exe)
 const tasks = ['A', 'B'].map(name => entry.start(owner, name, taskLaunch(root, name, child)))
 process.send({ port: service.port, supervisors: tasks.map(task => task.pgid) })
 process.on('message', async message => {

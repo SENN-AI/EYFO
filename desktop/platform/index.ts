@@ -1,4 +1,4 @@
-import { macCliResolver, windowsCliResolver } from './cli';
+import { type CliName, macCliResolver, windowsCliResolver, prepareWindowsResolver } from './cli';
 import { MacProcessOwner, WindowsProcessOwner } from './process';
 import { mkdir, lstat } from 'node:fs/promises';
 import path from 'node:path';
@@ -87,13 +87,19 @@ export function hasIsolatedPath() {
 export * from './cli';
 export * from './process';
 
-/** Pass both fields to discovery so probing and invocation use the same platform. */
+/** Await prepare() before passing the scoped resolver and owner to discovery. */
 export function createCliPlatform() {
   if (process.platform === 'win32' && process.arch === 'x64') {
-    return { resolver: windowsCliResolver, owner: new WindowsProcessOwner() };
+    const owner = new WindowsProcessOwner();
+    const prepare = async (name: CliName, projects: readonly string[], path?: string, signal?: AbortSignal) => ({
+      owner, resolver: await prepareWindowsResolver(name, projects, path,
+        signal ? AbortSignal.any([signal, owner.signal]) : owner.signal),
+    });
+    return { resolver: windowsCliResolver, owner, prepare };
   }
   if (process.platform === 'darwin' && process.arch === 'arm64') {
-    return { resolver: macCliResolver, owner: new MacProcessOwner() };
+    const pair = { resolver: macCliResolver, owner: new MacProcessOwner() };
+    return { ...pair, prepare: async () => pair };
   }
   throw new Error('Unsupported CLI platform');
 }

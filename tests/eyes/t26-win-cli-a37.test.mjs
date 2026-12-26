@@ -4,7 +4,9 @@ import { randomUUID } from 'node:crypto'
 import { copyFile, link, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { versionOf } from '../../desktop/platform/cli.ts'
+import { createCliPlatform } from '../../desktop/platform/index.ts'
+import { buildSupervisor } from '../../desktop/platform/win32-build.ts'
+import { windowsCliResolver, versionOf } from '../../desktop/platform/cli.ts'
 import { literal, remove, workspace } from './t26-fixtures.mjs'
 
 const shim = String.raw`@ECHO off
@@ -54,18 +56,11 @@ async function wrapper(root) {
   const script = join(root, 'node_modules', '@openai', 'codex', 'bin', 'codex.js')
   await mkdir(dirname(script), { recursive: true })
   await writeFile(cmd, shim)
-  await writeFile(script, `
-const fs = require('node:fs')
-fs.appendFileSync(__filename + '.seen', process.execPath + '|' + __filename + '\\n')
-if (process.argv[2] === '--version') console.log('1.2.3')
-else {
-  for (const arg of process.argv.slice(2)) console.log(Buffer.from(arg).toString('base64'))
-  process.stdin.pipe(process.stdout)
-}`)
+  await writeFile(script, "require('node:fs').writeFileSync(__filename + '.seen', 'unexpected');process.exit(7)")
   return { cmd, node, script }
 }
 
-async function exercise(w, entry, executable, script) {
+async function exercise(w, entry, executable) {
   assert.equal(entry.executable.toLowerCase(), executable.toLowerCase())
   assert.equal(await versionOf(entry, w.owner), '1.2.3')
   const argv = [literal, '', 'a\\\"b', 'last \\', '&', '|', '^', '%OS%', '>', '!']
@@ -77,8 +72,8 @@ async function exercise(w, entry, executable, script) {
   const lines = Buffer.concat(chunks).toString().split(/\r?\n/)
   assert.deepEqual(Buffer.from(lines.pop()), Buffer.from(literal))
   assert.deepEqual(lines.map(line => Buffer.from(line, 'base64')), argv.map(s => Buffer.from(s)))
-  const seen = (await readFile((script ?? executable) + '.seen', 'utf8')).trim().split(/\r?\n/)
-  assert.deepEqual(seen.map(s => s.toLowerCase()), Array(2).fill([executable, script].filter(Boolean).join('|').toLowerCase()))
+  const seen = (await readFile(executable + '.seen', 'utf8')).trim().split(/\r?\n/)
+  assert.deepEqual(seen.map(s => s.toLowerCase()), Array(2).fill(executable.toLowerCase()))
 }
 
 test('A37 auto-discovery prefers exe, rejects collisions and unknown cmd/bat, manual exe, replacement', async t => {
@@ -91,18 +86,18 @@ test('A37 auto-discovery prefers exe, rejects collisions and unknown cmd/bat, ma
   const cmd = join(dir, 'codex.cmd')
   const bat = join(dir, 'codex.bat')
   await writeFile(cmd, '@echo unknown')
-  assert.throws(() => w.resolve(), /unknown_wrapper.*\.exe/)
+  await assert.rejects(w.resolve(), /unknown_wrapper.*\.exe/)
   await rename(cmd, bat)
-  assert.throws(() => w.resolve(), /unknown_wrapper/)
+  await assert.rejects(w.resolve(), /unknown_wrapper/)
   const manual = await direct(w.root)
-  await exercise(w, w.resolve(manual), manual)
+  await exercise(w, await w.resolve(manual), manual)
   const exe = join(dir, 'codex.exe')
   await copyFile(manual, exe)
-  const entry = w.resolve()
+  const entry = await w.resolve()
   await exercise(w, entry, exe)
   await mkdir(join(dir, 'bin'))
   await copyFile(exe, join(dir, 'bin', 'codex.exe'))
-  assert.throws(() => w.resolve(), /ambiguous/)
+  await assert.rejects(w.resolve(), /ambiguous/)
   await rename(exe, exe + '.old')
   await copyFile(manual, exe)
   assert.throws(() => entry.assertCurrent(), /changed/)
@@ -113,14 +108,39 @@ test('A37 auto-discovery prefers exe, rejects collisions and unknown cmd/bat, ma
 test('A37 exact npm shim, missing runtime, byte-exact argv/stdin, script and shim revalidation', async t => {
   const w = await workspace(t)
   const { cmd, node, script } = await wrapper(w.root)
-  assert.throws(() => w.resolve(cmd), /missing_runtime/)
+  await assert.rejects(w.resolve(cmd), /missing_runtime/)
   await copyFile(process.execPath, node)
-  const entry = w.resolve(cmd)
-  await exercise(w, entry, node, script)
+  await assert.rejects(w.resolve(cmd), /native_layout.*\.exe/)
+  const pkg = dirname(dirname(script))
+  const vendor = join(pkg, 'node_modules', '@openai', 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc')
+  const bin = join(vendor, 'bin')
+  await mkdir(bin, { recursive: true })
+  const native = await direct(bin)
+  const entry = await w.resolve(cmd)
+  await exercise(w, entry, native)
+  await assert.rejects(readFile(script + '.seen'), { code: 'ENOENT' })
+  await assert.rejects(windowsCliResolver.resolve('codex', [bin], cmd), /project_path/)
+  await mkdir(join(vendor, 'codex'))
+  const duplicate = join(vendor, 'codex', 'codex.exe')
+  await copyFile(native, duplicate)
+  await assert.rejects(w.resolve(cmd), /native_layout/)
+  await rm(duplicate)
+  const bytes = await readFile(native)
+  await writeFile(native, Buffer.concat([bytes, Buffer.of(0)]))
+  await assert.rejects(versionOf(entry, w.owner))
+  assert.equal((await readFile(native + '.seen', 'utf8')).trim().split(/\r?\n/).length, 2)
+  await rename(bin, bin + '-old')
+  await copyFile(join(bin + '-old', 'codex.exe'), join(w.project, 'codex.exe'))
+  await symlink(w.project, bin, 'junction')
+  await assert.rejects(w.resolve(cmd), /unsafe_path|project_path/)
+  await rm(bin)
+  await rename(bin + '-old', bin)
+  const beforeScriptChange = await w.resolve(cmd)
   await writeFile(script, "console.log('1.2.3')")
+  await assert.rejects(versionOf(beforeScriptChange, w.owner))
   await assert.rejects(versionOf(entry, w.owner))
   await writeFile(cmd, shim + 'echo injected')
-  assert.throws(() => w.resolve(cmd), /unknown_wrapper/)
+  await assert.rejects(w.resolve(cmd), /unknown_wrapper/)
 })
 
 test('A37 project entries, PATH, aliases, hardlinks, writable file and directory denied', async t => {
@@ -129,43 +149,47 @@ test('A37 project entries, PATH, aliases, hardlinks, writable file and directory
   for (const ext of ['exe', 'cmd', 'bat']) {
     const file = join(w.project, 'codex.' + ext)
     if (ext !== 'exe') await writeFile(file, shim)
-    assert.throws(() => w.resolve(file), /project_path/)
+    await assert.rejects(w.resolve(file), /project_path/)
   }
   const path = process.env.PATH
   try {
     process.env.PATH = w.project
-    assert.equal(w.resolve(), undefined)
+    assert.equal(await w.resolve(), undefined)
   } finally { process.env.PATH = path }
-  assert.throws(() => w.resolve('codex.exe'), /unsafe_path/)
+  await assert.rejects(w.resolve('codex.exe'), /unsafe_path/)
   const alias = join(w.root, 'alias')
   await symlink(w.project, alias, 'junction')
-  assert.throws(() => w.resolve(join(alias, 'codex.exe')), /unsafe_path/)
+  await assert.rejects(w.resolve(join(alias, 'codex.exe')), /unsafe_path/)
   const exe = join(w.root, 'codex.exe')
   await symlink(fake, exe, 'file')
-  assert.throws(() => w.resolve(exe), /unsafe_path/)
+  await assert.rejects(w.resolve(exe), /unsafe_path/)
   await rm(exe)
   await link(fake, exe)
-  assert.throws(() => w.resolve(exe), /unsafe_path/)
+  await assert.rejects(w.resolve(exe), /unsafe_path/)
   await rm(exe)
   await copyFile(fake, exe)
   const grant = file => execFileSync(join(process.env.SystemRoot, 'System32', 'icacls.exe'),
     [file, '/grant', '*S-1-1-0:(M)'], { shell: false })
   grant(exe)
-  assert.throws(() => w.resolve(exe), /unsafe_acl/)
+  await assert.rejects(w.resolve(exe), /unsafe_acl/)
   await rm(exe)
   await copyFile(fake, exe)
-  assert.ok(w.resolve(exe))
+  assert.ok(await w.resolve(exe))
   grant(w.root)
-  assert.throws(() => w.resolve(exe), /unsafe_acl/)
+  await assert.rejects(w.resolve(exe), /unsafe_acl/)
 })
 
 test('A38 remote submission canceled without receipt stays pending_verification', async t => {
   const { AgentHub, AgentStore, discover } = await import('../../server/eyes/agents/index.ts')
-  const { windowsCliResolver } = await import('../../desktop/platform/cli.ts')
   const w = await workspace(t)
   const store = new AgentStore(w.root, [w.project])
+  const platform = createCliPlatform()
+  t.after(() => platform.owner.close())
+  const confirmedPath = await direct(w.root)
+  const pair = await platform.prepare('codex', [w.project], confirmedPath)
+  assert.throws(() => pair.resolver.resolve('codex', [w.root], confirmedPath), /scope changed/)
   const tool = await discover(store, {
-    name: 'codex', owner: w.owner, resolver: windowsCliResolver, confirmedPath: await direct(w.root),
+    name: 'codex', ...pair, confirmedPath,
     projects: [w.project], identity: () => ({ machine: 'runner', account: 'offline', login: 'present' }),
   })
   assert.ok(tool.cache)
@@ -203,4 +227,30 @@ test('A38 remote submission canceled without receipt stays pending_verification'
   assert.deepEqual(receipts.map(r => r.status), ['submitted', 'pending_verification'])
   assert.deepEqual(receipts.map(r => r.reason), ['authorized', 'remote_unknown'])
   assert.equal(receipts[0].task, receipts[1].task)
+})
+
+test('A37 forged SystemRoot cannot select loader or compiler', async t => {
+  const w = await workspace(t)
+  const exe = await direct(w.root)
+  const previous = process.env.SystemRoot
+  try {
+    process.env.SystemRoot = 'Z:\\Windows'
+    await assert.rejects(w.resolve(exe), /Untrusted SystemRoot/)
+    await assert.rejects(buildSupervisor(new AbortController().signal), /Untrusted SystemRoot/)
+  } finally { process.env.SystemRoot = previous }
+})
+
+test('A37 compiler directory isolates inherit-only Everyone write grants', async t => {
+  const { root } = await workspace(t)
+  const icacls = join(process.env.SystemRoot, 'System32', 'icacls.exe')
+  execFileSync(icacls, [root, '/grant', '*S-1-1-0:(OI)(CI)(IO)(M)'], { shell: false })
+  const canary = join(root, 'canary.txt')
+  await writeFile(canary, 'canary')
+  const inspect = file => execFileSync(icacls, [file, '/findsid', '*S-1-1-0'], { encoding: 'utf8', shell: false })
+  assert.match(inspect(canary), /canary\.txt/i)
+  let dir
+  const bytes = await buildSupervisor(new AbortController().signal, root, (_pid, path) => { dir = path })
+  assert.ok(dir)
+  assert.equal(Buffer.from(bytes, 'base64').toString('ascii', 0, 2), 'MZ')
+  await assert.rejects(readFile(dir), { code: 'ENOENT' })
 })
