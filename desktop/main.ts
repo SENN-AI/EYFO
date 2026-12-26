@@ -1,5 +1,4 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { get } from 'node:http';
 import { connectAuthority } from './session';
 import { mkdir } from 'node:fs/promises';
 import { publishOnce } from '../server/eyes/atomic-file';
@@ -117,25 +116,14 @@ async function start() {
     return app.getVersion();
   });
   if (selfCheck) {
-    // Only self-check probes can deliberately replay a retired key. The
-    // destination is fixed and node:http never follows redirects.
-    function probe(token: string) {
-      return new Promise<number | undefined>((resolve, reject) => {
-        const request = get(origin + '/api/local/health', {
-          headers: { origin, [sessionHeader]: token, 'x-eyes-project': projectId },
-          agent: false, signal: AbortSignal.timeout(2000),
-        }, response => { response.resume(); resolve(response.statusCode); });
-        request.on('error', reject);
-      });
-    }
     let rotated = false;
     ipcMain.handleOnce('eyes:await-rotation', async event => {
       if (!trusted(event)) return false;
-      const old = await authority.credential();
-      if (await probe(old.token) !== 200) return false;
-      await delay(Math.max(0, old.expiresAt - Date.now()) + 10);
-      const next = await authority.credential();
-      rotated = next.token !== old.token && await probe(old.token) === 401 && await probe(next.token) === 200;
+      // Only compare deadlines acknowledged by the utility. The window
+      // must exercise the new session after the original deadline passes.
+      const { expiresAt } = await authority.credential();
+      await delay(Math.max(0, expiresAt - Date.now()) + 10);
+      rotated = (await authority.credential()).expiresAt > expiresAt;
       return rotated;
     });
     ipcMain.handleOnce('eyes:checked', async (event, result) => {

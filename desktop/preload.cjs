@@ -33,6 +33,11 @@ async function checkChannels() {
   thumbnail.src = '/api/local/boards/' + project.projectId + '/' + board.boardId + '/thumbnail.webp'
   await thumbnail.decode()
   if (thumbnail.naturalWidth !== 168) throw new Error('thumbnail')
+  async function checkHealth() {
+    const response = await fetch('/api/local/health', { cache: 'no-store' })
+    const health = await response.json()
+    if (response.status !== 200 || health.ok !== true || health.service !== 'eyes') throw new Error('health')
+  }
   async function textProgress() {
     const response = await fetch('/api/local/agent/runtime/turn', command)
     const lines = (await response.text()).trim().split('\n').map(line => JSON.parse(line))
@@ -54,11 +59,13 @@ async function checkChannels() {
     })
     return { stream, progress, connected }
   }
+  await checkHealth()
   await textProgress()
   const first = executionProgress(0)
   const sequence = await first.progress
   first.stream.close()
   if (!await ipcRenderer.invoke('eyes:await-rotation')) throw new Error('rotation')
+  await checkHealth()
   await textProgress()
   const next = executionProgress(sequence)
   await Promise.race([next.connected, next.progress])

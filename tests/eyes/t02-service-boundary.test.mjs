@@ -10,7 +10,7 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { listPackage } from '@electron/asar'
+import { extractFile, listPackage } from '@electron/asar'
 import electron from 'electron'
 import { publishOnce } from '../../server/eyes/atomic-file.ts'
 
@@ -153,6 +153,16 @@ test('A02/A03 packaged darwin-arm64 authority, native launch and teardown', asyn
     execFileSync('/usr/bin/ditto', [resolve('out/EYES-darwin-arm64/EYES.app'), bundle])
     const asar = join(bundle, 'Contents/Resources/app.asar')
     const files = listPackage(asar)
+    // Inspect the actual shipped entry points. Only the external fixture
+    // host may manually replay retired credentials against the utility.
+    const main = ['desktop/main.cjs', 'dist-electron/main.cjs']
+      .map(file => extractFile(asar, file).toString()).join('\n')
+    assert.ok(!/['"](?:node:)?https?['"]/.test(main), 'unexpected HTTP client in desktop main')
+    assert.equal(main.match(/\[sessionHeader\]/g)?.length, 1)
+    const injection = main.indexOf('headers[sessionHeader] = token')
+    const beforeSend = main.indexOf('.webRequest.onBeforeSendHeaders(')
+    assert.ok(beforeSend >= 0 && injection > beforeSend && injection < main.indexOf('.webRequest.onHeadersReceived('))
+    assert.ok(!extractFile(asar, 'dist-electron/preload.cjs').includes('x-eyes-session'))
     assert.ok(!files.some(name => /^\/(server|src|scripts|tests|docs)(\/|$)|\/(\.env|\.retake)|\/node_modules\/(vite|tsx)\//.test(name)))
     const unpacked = manifest(asar + '.unpacked').map(([file]) => file)
     for (const suffix of ['/sharp/lib/index.js', 'sharp-darwin-arm64.node', '.dylib']) {
