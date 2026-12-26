@@ -1,0 +1,354 @@
+.execution-result-stage > video {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: #10141c;
+  object-fit: contain;
+}
+
+.group-media-video-thumbnail {
+  display: grid;
+  width: 100%;
+  height: 100%;
+  place-items: center;
+  background: #1e293b;
+  color: #cbd5e1;
+}
+
+.group-inspector-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.group-inspector-summary h3:not(:first-child) {
+  margin-top: 8px;
+}
+
+.workflow-run-step-list {
+  display: grid;
+  gap: 6px;
+}
+
+.workflow-stage-list {
+  display: grid;
+  gap: 7px;
+}
+
+.workflow-stage {
+  display: grid;
+  gap: 5px;
+  padding: 9px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: 11px;
+}
+
+.workflow-stage-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.workflow-stage-heading > span {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workflow-stage-heading > strong {
+  color: #475569;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.workflow-stage > small {
+  color: #64748b;
+  font-size: 10px;
+}
+
+.workflow-stage.is-ready .workflow-stage-heading > strong,
+.workflow-stage.is-succeeded .workflow-stage-heading > strong {
+  color: #15803d;
+}
+
+.workflow-stage.is-needs_attention .workflow-stage-heading > strong {
+  color: #c2410c;
+}
+
+.workflow-run-step {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 10px;
+  padding: 8px 9px;
+  border: 1px solid #e2e8f0;
+  border-radius: 7px;
+  background: #f8fafc;
+  font-size: 11px;
+}
+
+.workflow-run-step > span {
+  overflow: hidden;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workflow-run-step > strong {
+  color: #475569;
+  font-size: 10px;
+}
+
+.workflow-run-step > small {
+  grid-column: 1 / -1;
+  color: #64748b;
+  font-size: 10px;
+}
+
+.workflow-run-step.is-ready > strong,
+.workflow-run-step.is-succeeded > strong {
+  color: #15803d;
+}
+
+.workflow-run-step.is-failed > strong,
+.workflow-run-step.is-blocked > strong {
+  color: #c2410c;
+}
+
+.workflow-gate-list {
+  display: grid;
+  gap: 8px;
+}
+
+.workflow-gate {
+  display: grid;
+  gap: 6px;
+  padding: 9px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: 11px;
+}
+
+.workflow-gate-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.workflow-gate-heading > span {
+  overflow: hidden;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workflow-gate-heading > strong {
+  color: #475569;
+  font-size: 10px;
+}
+
+.workflow-gate.is-waiting_approval {
+  border-color: #fde68a;
+  background: #fffbeb;
+}
+
+.workflow-gate.is-waiting_approval .workflow-gate-heading > strong {
+  color: #b45309;
+}
+
+.workflow-gate.is-passed .workflow-gate-heading > strong {
+  color: #15803d;
+}
+
+.workflow-gate.is-failed {
+  border-color: #fecaca;
+  background: #fff7f7;
+}
+
+.workflow-gate.is-failed .workflow-gate-heading > strong {
+  color: #b91c1c;
+}
+
+.workflow-gate > small {
+  color: #64748b;
+  font-size: 10px;
+}
+
+.workflow-gate > ul {
+  display: grid;
+  gap: 3px;
+  margin: 2px 0;
+  padding-left: 18px;
+  color: #475569;
+}
+
+.workflow-gate-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.workflow-gate-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 29px;
+  padding: 5px 9px;
+  border: 1px solid #bbf7d0;
+  border-radius: 7px;
+  background: #f0fdf4;
+  color: #15803d;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.workflow-gate-actions button.is-danger {
+  border-color: #fecaca;
+  background: #fff7f7;
+  color: #b91c1c;
+}
+
+.agent-run-summary {
+  display: grid;
+  gap: 9px;
+  padding: 10px;
+  border: 1px solid #dbeafe;
+  border-radius: 8px;
+  background: #f8fbff;
+}
+
+.agent-run-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.agent-run-create {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid #dbeafe;
+  border-radius: 8px;
+  background: #f8fbff;
+}
+
+.agent-run-create label {
+  display: grid;
+  gap: 5px;
+  color: #475569;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.agent-run-create select {
+  min-width: 0;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid #bfdbfe;
+  border-radius: 7px;
+  background: #fff;
+  color: #1e293b;
+  font: inherit;
+  font-size: 11px;
+}
+
+.agent-run-actions button,
+.agent-run-start {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 6px 10px;
+  border: 1px solid #bfdbfe;
+  border-radius: 7px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.agent-run-actions button:hover,
+.agent-run-start:hover {
+  background: #dbeafe;
+}
+
+.agent-run-actions button.is-danger {
+  border-color: #fecaca;
+  background: #fff7f7;
+  color: #b91c1c;
+}
+
+.agent-run-error {
+  margin: 0;
+  color: #b91c1c;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.group-inspector .execution-inspector-details {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.execution-result-thumbnails button.is-accepted {
+  border-color: #22c55e;
+  opacity: 1;
+}
+
+.execution-result-thumbnails button.is-selected.is-accepted {
+  border-color: #60a5fa;
+  box-shadow: 0 0 0 2px #22c55e;
+}
+
+.execution-result-thumbnails span.execution-result-selected-mark {
+  top: 3px;
+  right: 3px;
+  bottom: auto;
+  width: 18px;
+  min-width: 18px;
+  background: #16a34a;
+}
+
+.workflow-output-selection {
+  display: inline-flex;
+  min-height: 34px;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 7px 11px;
+  border: 1px solid #86efac;
+  border-radius: 7px;
+  background: #f0fdf4;
+  color: #15803d;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.workflow-output-selection:hover {
+  background: #dcfce7;
+}
+
+.workflow-output-selection.is-accepted,
+.workflow-output-selection:disabled {
+  cursor: default;
+  opacity: 0.78;
+}

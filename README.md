@@ -16,3 +16,9 @@ EYES（仓库名 `SENN-AI/EYFO`）是面向创作者的本地视觉艺术与设�
 - [规划方案 v1.2 PDF](docs/plan/EYES-Electron-v1.2.pdf)
 - [开发任务与分端验收工作簿 Excel](docs/plan/EYES-Electron-v1.2.xlsx)
 - [实施工单索引](docs/tickets.md)
+
+## T01 冷构建
+
+使用 `.nvmrc` 指定的 Node 24.18.0，在干净目录依次运行 `npm ci`、`npm run typecheck`、`npm run build`。保留可选依赖，Mac 和 Windows 分别安装。上游版本、改动和原生依赖见[基线清单](docs/upstream-baseline.json)。
+
+`desktop:package:mac` 和 `desktop:package:win` 分别指定 darwin-arm64 与 win32-x64。当前主进程就绪即退出，尚无桌面窗口或生产服务。上游插件与 MCP 文件保留供基线测试，未接入 EYES 桌面入口。

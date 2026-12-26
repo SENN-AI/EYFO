@@ -1,0 +1,87 @@
+@media (max-width: 960px) {
+  .top-bar {
+    top: 10px;
+    left: 10px;
+    max-width: calc(100vw - 76px);
+  }
+
+  .agent-workspace-trigger {
+    top: 10px;
+    right: 10px;
+  }
+
+  .top-bar-actions {
+    gap: 4px;
+  }
+
+  .icon-button,
+  .autosave-indicator,
+  .language-button {
+    width: 32px;
+    height: 32px;
+  }
+
+  .autosave-indicator.is-error {
+    width: 32px;
+    min-width: 32px;
+    padding: 0;
+  }
+
+  .autosave-error-label {
+    display: none;
+  }
+
+  .language-button {
+    min-width: 42px;
+    padding: 0 6px;
+  }
+
+  .floating-toolbar {
+    top: 50%;
+    bottom: auto;
+    left: 10px;
+    max-height: calc(100vh - 150px);
+    overflow-y: auto;
+  }
+
+  .skill-composer {
+    bottom: 70px;
+    width: calc(100vw - 20px);
+  }
+
+  .skill-composer-entrypoint { max-width: 140px; }
+  .skill-composer-recommended > span { display: none; }
+
+  .canvas-utility-dock {
+    bottom: 10px;
+    left: 10px;
+  }
+
+  .canvas-minimap {
+    left: 10px !important;
+    bottom: 68px !important;
+    width: 150px !important;
+    height: 110px !important;
+  }
+
+}
+
+@media (max-width: 640px) {
+  .skill-composer-controls {
+    flex-wrap: wrap;
+  }
+
+  .skill-composer-controls .image-composer-controls {
+    order: 3;
+    width: 100%;
+    flex-basis: 100%;
+  }
+
+  .skill-composer-mention-trigger {
+    margin-left: auto;
+  }
+
+  .skill-composer-entrypoint { max-width: 150px; }
+  .skill-composer-entrypoint-main { padding-left: 8px; }
+  .skill-composer-recommended { overflow-x: auto; }
+}

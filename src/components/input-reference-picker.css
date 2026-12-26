@@ -1,0 +1,225 @@
+.input-reference-picker {
+  position: fixed;
+  z-index: 2200;
+  display: grid;
+  width: 360px;
+  max-height: 450px;
+  gap: 10px;
+  padding: 12px;
+  overflow: hidden;
+  border: 1px solid #d8dee8;
+  border-radius: 8px;
+  background: #ffffff;
+  box-shadow: 0 18px 44px rgb(15 23 42 / 20%);
+}
+
+.input-reference-picker > header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.input-reference-picker > header > span {
+  display: grid;
+  gap: 3px;
+}
+
+.input-reference-picker > header strong {
+  color: #111827;
+  font-size: 14px;
+  line-height: 1.25;
+}
+
+.input-reference-picker > header small {
+  color: #64748b;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.input-reference-picker > header button {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 6px;
+  background: transparent;
+  color: #64748b;
+}
+
+.input-reference-image-list {
+  display: grid;
+  max-height: 350px;
+  gap: 4px;
+  overflow-y: auto;
+}
+
+.input-reference-image-list button {
+  display: flex;
+  width: 100%;
+  min-height: 52px;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  background: transparent;
+  color: #334155;
+  text-align: left;
+}
+
+.input-reference-image-list button:hover {
+  background: #eef2ff;
+  color: #1d4ed8;
+}
+
+.input-reference-image-list img,
+.input-reference-selected-image img {
+  width: 48px;
+  height: 38px;
+  flex: 0 0 auto;
+  border-radius: 5px;
+  object-fit: cover;
+}
+
+.input-reference-image-list span {
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 680;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.input-reference-selected-image {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #f8fafc;
+}
+
+.input-reference-slot-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.input-reference-slot-options button {
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--retake-border);
+  border-radius: 7px;
+  background: var(--retake-surface-subtle);
+  color: var(--retake-muted);
+  font-size: 11px;
+  font-weight: 680;
+}
+
+.input-reference-slot-options button:hover,
+.input-reference-slot-options button.is-selected {
+  border-color: var(--retake-accent-border);
+  background: var(--retake-accent-soft);
+  color: var(--retake-accent);
+}
+
+.input-reference-picker .image-composer-reference-editor {
+  position: static;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+}
+
+.input-reference-confirm {
+  min-height: 34px;
+  border-radius: 8px;
+  background: var(--retake-accent);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 720;
+}
+
+.input-reference-confirm:disabled {
+  cursor: not-allowed;
+  opacity: 0.42;
+}
+
+.input-reference-empty {
+  display: flex;
+  min-height: 96px;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: #64748b;
+  font-size: 12px;
+}
+
+.operation-from-image-picker {
+  position: fixed;
+  z-index: 2200;
+  display: grid;
+  width: 284px;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--retake-border);
+  border-radius: 10px;
+  background: var(--retake-surface);
+  box-shadow: var(--retake-shadow-popover);
+}
+
+.operation-from-image-picker > header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 2px 6px;
+}
+
+.operation-from-image-picker > header > span,
+.operation-from-image-picker > button > span {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+
+.operation-from-image-picker > header strong,
+.operation-from-image-picker > button strong {
+  font-size: 12px;
+}
+
+.operation-from-image-picker small {
+  color: var(--retake-muted);
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.operation-from-image-picker > header button {
+  display: grid;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--retake-muted);
+}
+
+.operation-from-image-picker > button {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  padding: 9px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: var(--retake-surface-subtle);
+  color: var(--retake-text);
+  text-align: left;
+}
+
+.operation-from-image-picker > button:hover {
+  border-color: var(--retake-accent-border);
+  background: var(--retake-accent-soft);
+  color: var(--retake-accent);
+}

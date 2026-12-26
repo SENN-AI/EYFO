@@ -1,0 +1,70 @@
+{
+  "packages": [
+    {
+      "bytes": 14952,
+      "file": "retake-tools-package-archive-0.1.0.tgz",
+      "integrity": "sha512-VmyLbLbeKsjO00ZdW/T1FF+W4rgHoDVOoZdMm4Qf7xyhq5YLprbGdxpJTQAZwY9CDFLXrDqnzHWW4HyGxmuZNg==",
+      "name": "@retake-tools/package-archive",
+      "sha256": "sha256:a25a2f33c7aa613007e2c9c26e2e5b19ceaaa9195ef7fe998c0c8f0ae2faf604",
+      "version": "0.1.0"
+    },
+    {
+      "bytes": 3585,
+      "file": "retake-tools-package-cli-0.1.0.tgz",
+      "integrity": "sha512-4LSebIsDvCbg0xgOHUdluIz9frjylw1O4jtsMVU9HsBJZgAIDjfskhIbnF7L2CHeNV+RXCU60+Yb/xDFoYPW0A==",
+      "name": "@retake-tools/package-cli",
+      "sha256": "sha256:6b88b997380fd31e6e0f9174987fc066e15a4170214dea8c731e115e9148325f",
+      "version": "0.1.0"
+    },
+    {
+      "bytes": 15920,
+      "file": "retake-tools-package-contracts-0.1.0.tgz",
+      "integrity": "sha512-/rpiuKPpfuN/uTol6WT4DxgX1Af+jbu8F0+559rc/yOWIvsroW2oHzkh5Bk7qLc29K5OgAKFmzLDp2FtScoNMg==",
+      "name": "@retake-tools/package-contracts",
+      "sha256": "sha256:f42443123aa325f4384a3dbe580698cf883349dbdcfba9368c1d9cc915669035",
+      "version": "0.1.0"
+    },
+    {
+      "bytes": 25935,
+      "file": "retake-tools-package-manager-0.1.0.tgz",
+      "integrity": "sha512-jP5uH2pu3+4QwoYmxPI5390rJl07ctu3TUHjHe18VoW4ioQ7yLTCRHeZ3IfiX2QNA/AV9qpDxpCjPgvrV9zmSw==",
+      "name": "@retake-tools/package-manager",
+      "sha256": "sha256:99894af34394c7fea99679a8ccd190e126eb8fd59325b8ea5e198f340eb0e398",
+      "version": "0.1.0"
+    },
+    {
+      "bytes": 11292,
+      "file": "retake-tools-package-registry-client-0.1.0.tgz",
+      "integrity": "sha512-d9uvX0ZQcnWBC/OZXsNskx8FDB7nW/Xoh4sXueXHrd0718SUtYKOsJEbgHENDBIz3335cQNENX5LSa8YzD2UEA==",
+      "name": "@retake-tools/package-registry-client",
+      "sha256": "sha256:2ddbed54976f67abdfb9f7d5ba7974fa087dc89b56dc40b03a4e04757b08199f",
+      "version": "0.1.0"
+    },
+    {
+      "bytes": 3950,
+      "file": "retake-tools-package-sdk-0.1.0.tgz",
+      "integrity": "sha512-tBhUT2o0MFZ5gdk9bM0HlH0Xbhdq6PmeT7TYTlAeDWmi/MfmZO7zSWkZCJbr6aNIsPeyi+7srVtphHk59PR5Rg==",
+      "name": "@retake-tools/package-sdk",
+      "sha256": "sha256:b18d16918005c24f52b73a5760661d40e7bbc212586ca780743872f77533ae7e",
+      "version": "0.1.0"
+    },
+    {
+      "bytes": 21153,
+      "file": "retake-tools-plugin-runtime-0.1.0.tgz",
+      "integrity": "sha512-fuYI+KL42OXSNjmwWPQpd1FPgxTlpfhzbu7iQmytpV8H95615OFDZQF8adJ5gpQzYoB5VkWJeBhWM1/V+x8oUw==",
+      "name": "@retake-tools/plugin-runtime",
+      "sha256": "sha256:53a89d33338bae27f5b4f1b53e2d8608c8fc68df9a5bb19f69cb8472ccbd3285",
+      "version": "0.1.0"
+    },
+    {
+      "bytes": 3086,
+      "file": "retake-plugin-api-0.1.0.tgz",
+      "integrity": "sha512-lq89mHeumWDnmQzeU+rwvFX+D02oswOG0GX8V6FK0xvXuRo2mtHuL8KmfA51PKvyW0LtxDv9sMW3vwi/J64UTw==",
+      "name": "@retake/plugin-api",
+      "sha256": "sha256:2ea8a39e3042ec8f2ede985b0bcf6a034b895c38795957c30a87972e0463b994",
+      "version": "0.1.0"
+    }
+  ],
+  "schemaVersion": 1,
+  "toolchainVersion": "0.1.0"
+}

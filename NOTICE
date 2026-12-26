@@ -1,0 +1,11 @@
+Retake Whiteboard
+Copyright 2026 Retake Tools
+
+This product includes software developed by Retake Tools.
+https://retake.tools/
+
+EYES (EYFO) modifications
+Based on Retake Whiteboard 9463a9dd369c5f026ad9963a84349a0a24dea8f0.
+EYES retains its own project documentation and contributor instructions,
+merges ignore rules, pins sharp and adds an Electron Forge desktop skeleton.
+See docs/upstream-baseline.json for the file and dependency record.

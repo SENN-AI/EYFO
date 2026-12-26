@@ -1,0 +1,5 @@
+@import './styles/base.css';
+@import './styles/toolbars.css';
+@import './styles/local-controls.css';
+@import './styles/canvas.css';
+@import './styles/responsive.css';

@@ -1,0 +1,45 @@
+{
+  "name": "retake-whiteboard",
+  "version": "0.1.4",
+  "description": "Retake Whiteboard MCP tools and Codex skill for Retake video workflow board operations.",
+  "author": {
+    "name": "Retake Tools",
+    "url": "https://github.com/retake-tools"
+  },
+  "homepage": "https://github.com/retake-tools/whiteboard",
+  "repository": "https://github.com/retake-tools/whiteboard",
+  "license": "Apache-2.0",
+  "keywords": [
+    "whiteboard",
+    "mcp",
+    "codex",
+    "video-workflow",
+    "asset-generation",
+    "annotation"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Retake Whiteboard",
+    "shortDescription": "Run Retake video workflow board operations through Codex and MCP.",
+    "longDescription": "Retake Whiteboard provides MCP writeback tools and a Codex skill for a local-first visual production canvas. Projects and boards share image Operations, Package-provided Skills and Workflows, Agent activity, Assets, Executions, and Artifacts across Codex and other configured execution routes.",
+    "developerName": "Retake Tools",
+    "category": "Productivity",
+    "websiteURL": "https://github.com/retake-tools/whiteboard",
+    "brandColor": "#2563EB",
+    "capabilities": [
+      "MCP writeback",
+      "Video workflow board operations",
+      "Image generation and editing",
+      "Package Skills and Workflows",
+      "Agent workspace operations",
+      "Project and board binding",
+      "Asset import"
+    ],
+    "defaultPrompt": [
+      "Use Retake Whiteboard MCP tools to write this video workflow result back.",
+      "Bind this Codex workspace to my Retake Whiteboard board.",
+      "Run the Retake image-stage annotation edit and update the result block."
+    ]
+  }
+}

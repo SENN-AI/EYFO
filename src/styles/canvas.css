@@ -1,0 +1,107 @@
+.canvas-area {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: #eeeff2;
+  transition: width 160ms ease;
+}
+
+.board-background-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-color: #eeeff2;
+}
+
+.board-background-layer.is-image {
+  background-color: #eeeff2;
+}
+
+.canvas-area > .react-flow {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+}
+
+/* Chromium can briefly paint its fallback cursor while a pointer crosses the
+   many nested elements inside editable nodes. Keep one neutral cursor during
+   continuous motion, then restore each zone's semantic cursor after it idles. */
+.canvas-area[data-pointer-moving='true'] .react-flow__node:not(.dragging),
+.canvas-area[data-pointer-moving='true'] .react-flow__node:not(.dragging) * {
+  cursor: default !important;
+}
+
+.react-flow__attribution {
+  display: none;
+}
+
+.canvas-minimap {
+  left: 16px !important;
+  bottom: 88px !important;
+  width: 188px !important;
+  height: 136px !important;
+  overflow: hidden;
+  border: 1px solid #d8dee8;
+  border-radius: 8px;
+  background: #ffffff;
+  box-shadow: 0 8px 24px rgb(16 24 40 / 12%);
+}
+
+.canvas-minimap .react-flow__minimap-node,
+.react-flow__minimap-node {
+  cursor: pointer;
+}
+
+.canvas-utility-dock {
+  position: absolute;
+  bottom: 16px;
+  left: 16px;
+  z-index: 9;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px;
+  border: 1px solid #d8dee8;
+  border-radius: 8px;
+  background: #ffffff;
+  box-shadow: 0 10px 26px rgb(16 24 40 / 12%);
+}
+
+.zoom-readout {
+  display: inline-flex;
+  min-width: 42px;
+  height: 30px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  color: #202938;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+}
+
+.canvas-utility-buttons {
+  display: flex;
+  gap: 3px;
+  align-items: center;
+}
+
+.canvas-utility-dock .icon-button {
+  width: 30px;
+  height: 30px;
+}
+
+.canvas-utility-dock .icon-button svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.75;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}

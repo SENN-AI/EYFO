@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "ticket": "T01",
+  "upstream": {
+    "repository": "https://github.com/retake-tools/whiteboard",
+    "commit": "9463a9dd369c5f026ad9963a84349a0a24dea8f0",
+    "tree": "1161ff905cb73ce1fa0b507c660612fed479130a",
+    "license": "Apache-2.0",
+    "fallback": {
+      "branch": "develop",
+      "commit": "5ce8d980276569c945ebba3cd779565a806a84a9",
+      "conditionsAllRequired": [
+        "工作台特有的构建或交互阻塞持续至少 2 人日",
+        "固定的 develop 退路在同一场景下通过"
+      ],
+      "action": "复用 Host Kit 并补最小界面。共有问题不触发回退。"
+    }
+  },
+  "optionalSource": {
+    "repository": "https://github.com/nexu-io/open-design",
+    "commit": "ed27ee546ea8a3a99e8842dbf118c4ecce8073e1",
+    "codeImported": false,
+    "scope": "仅考虑经独立测试的纯函数。排除整套服务、默认放行权限、整组 Agent 和中文名称归一化逻辑。"
+  },
+  "changesFromUpstream": {
+    "modified": {
+      "AGENTS.md": "沿用 EYFO 工程约定",
+      "README.md": "保留 EYFO 说明并增加 T01 复现入口",
+      ".gitignore": "合并本地工作区和产物规则，保留 docs 可跟踪",
+      "NOTICE": "完整保留 Retake 声明并追加 EYES 改动说明",
+      "package.json": "精确锁定 sharp，新增 Electron、Forge CLI、主入口和两端打包命令，保留上游全部脚本",
+      "package-lock.json": "统一 npm 锁文件，保留原版本和完整性摘要，增加桌面构建依赖"
+    },
+    "added": {
+      "docs/coordinator-brief.md": "EYFO 原有编排说明",
+      "docs/spec.md": "EYFO 原有规格",
+      "docs/tickets.md": "EYFO 原有工单索引",
+      "docs/plan/EYES-Electron-v1.2.md": "EYFO 原有开发规划",
+      "docs/plan/EYES-Electron-v1.2.pdf": "EYFO 原有规划 PDF",
+      "docs/plan/EYES-Electron-v1.2.xlsx": "EYFO 原有验收台账",
+      "docs/upstream-baseline.json": "T01 来源、版本、改动与归属清单",
+      "desktop/main.cjs": "最小主进程，启动就绪后退出",
+      "desktop/platform/index.ts": "支持的平台与架构类型",
+      "forge.config.cjs": "EYES 打包配置及 sharp 和 @img 解包规则"
+    },
+    "removed": []
+  },
+  "toolchain": {
+    "node": "24.18.0",
+    "nodeVersionFile": ".nvmrc",
+    "lockfile": "package-lock.json",
+    "electron": "45.8.2",
+    "@electron-forge/cli": "8.1.2",
+    "@electron-forge/core": "8.1.2",
+    "sharp": "0.34.5",
+    "nativePackages": {
+      "darwin-arm64": {
+        "@img/sharp-darwin-arm64": "0.34.5",
+        "@img/sharp-libvips-darwin-arm64": "1.2.4"
+      },
+      "win32-x64": {
+        "@img/sharp-win32-x64": "0.34.5"
+      }
+    }
+  },
+  "attribution": {
+    "retake": "Retake Tools，Apache-2.0，见 LICENSE 和 NOTICE。含 Host Kit 0.2.0、Retake Whiteboard Codex 插件 0.1.4 和上游技能。",
+    "packageToolchain": "vendor/package-toolchain 保留各版来源与发行清单。实际依赖为 retake-tools/package 0.1.7 的八个本地包，Apache-2.0。",
+    "dependencies": {
+      "MIT": ["Electron", "Electron Forge", "React", "React DOM", "React Flow", "MCP TypeScript SDK", "Vite"],
+      "Apache-2.0": ["sharp", "TypeScript", "AI SDK", "@img/sharp-darwin-arm64"],
+      "LGPL-3.0-or-later": ["@img/sharp-libvips-darwin-arm64"],
+      "Apache-2.0 AND LGPL-3.0-or-later": ["@img/sharp-win32-x64"]
+    },
+    "scope": "依赖摘要，逐包来源与许可证见锁文件及各包 LICENSE。上游 assets/readme 与 public/brand 用于原插件测试和界面，未新增字体或私人素材。分发前另核品牌、素材和运行时第三方声明。"
+  },
+  "privacy": {
+    "personalAccountsIncluded": false,
+    "credentialsIncluded": false,
+    "personalWorksIncluded": false,
+    "privatePathsIncluded": false,
+    "personalPreferencesIncluded": false
+  }
+}

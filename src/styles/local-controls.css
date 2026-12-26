@@ -1,0 +1,37 @@
+.tool-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.tool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tool-list button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  justify-content: flex-start;
+  padding: 0 10px;
+}
+
+.tool-list button:disabled {
+  cursor: default;
+  opacity: 0.42;
+}
+
+.toolbar-divider {
+  width: 1px;
+  height: 24px;
+  margin: 0 3px;
+  background: #d8dee8;
+}
+
+.floating-toolbar .toolbar-divider {
+  width: 24px;
+  height: 1px;
+  margin: 3px 0;
+}
