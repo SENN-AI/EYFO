@@ -4,7 +4,7 @@ import { ArrowUp, ImagePlus, X, Type } from 'lucide-react';
 import { Candidates, type Result } from './Candidates';
 import { LayerPicker } from './LayerPicker';
 import { compositionGuard } from './input';
-import { choosePair, cropBox, post, roles, type Box, type Pair, type Role, type Options } from './workbench';
+import { choosePair, cropBox, operationError, post, roles, type Box, type Pair, type Role, type Options } from './workbench';
 import type { BoardSnapshot } from '../core/types';
 import './generation.css';
 
@@ -168,7 +168,7 @@ export function GenerationPanel(props: Props) {
         choose={(layer, id) => {
           const next = { ...pair, [layer]: id };
           setPair(next);
-          void props.remember(next).catch(() => setMessage('组合未保存，请重试'));
+          void props.remember(next).catch(error => setMessage(operationError(error, '组合未保存，请重试')));
         }}/>}
       <p>按住 {props.mac ? '⌘' : 'Ctrl'} 多选，点击输入框上方缩略图框选。最多 4 张，默认 1 稿。</p>
       {!preview && <div className="eyes-row">

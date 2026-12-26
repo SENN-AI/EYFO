@@ -103,7 +103,7 @@ export class BillingLedger {
   // Live evidence is issued only by the adapter return path. Serialized
   // summaries and caller-supplied completion objects cannot mint admission.
   readonly #proofs = new Map<string, {
-    fingerprint: string; recovery: TamperRecovery; provider: WeakRef<Provider>; successes: Map<string, string>;
+    fingerprint: string; recovery: TamperRecovery; provider: WeakRef<Provider>; remaining: Set<string>; successes: Map<string, string>;
   }>();
 
   constructor(userData: string, projects: readonly string[], timeoutMs = 120_000) {
@@ -120,6 +120,21 @@ export class BillingLedger {
   hasLiveProof(requestId: string) { return this.#proofs.has(requestId); }
   release(requestId: string) { this.#proofs.delete(requestId); }
   dispose() { this.#proofs.clear(); }
+
+  // Successful slots retire at the engine. Failed slots retire directly on
+  // receipt, even when the final batch arrives via lookup with no receiver.
+  retireSlot(requestId: string, fingerprint: string, slot: string) {
+    const proof = this.#proofs.get(requestId);
+    if (proof?.fingerprint === fingerprint && proof.remaining.delete(slot) && !proof.remaining.size) {
+      this.release(requestId);
+    }
+  }
+
+  #retireFailed(state: State) {
+    for (const result of state.results) {
+      if (result.status === 'failed') this.retireSlot(state.intent.requestId, state.intent.fingerprint, result.slot);
+    }
+  }
 
   #checkRoot() {
     if (!lstatSync(this.#root).isDirectory() || realpathSync(this.#root) !== this.#root) throw storage();
@@ -200,6 +215,7 @@ export class BillingLedger {
     const proof = this.#proofs.get(requestId);
     if (proof && state.intent.fingerprint === proof.fingerprint) {
       for (const r of result.results) if (r.status === 'success') proof.successes.set(r.slot, r.sha256);
+      this.#retireFailed(state);
     }
     return view(state);
   }
@@ -214,8 +230,8 @@ export class BillingLedger {
     if (state.intent.fingerprint !== fingerprint || result?.status !== 'success' || result.sha256 !== sha256) {
       throw conflict();
     }
-    return { canceled: state.canceled,
-      failedSlots: state.results.filter(r => r.status === 'failed').map(r => r.slot) };
+    ledger.#retireFailed(state);
+    return { canceled: state.canceled };
   }
 
   // Stop waiting, not receiving. A late success is still appended by the
@@ -243,6 +259,7 @@ export class BillingLedger {
     const state = this.#require(requestId);
     const proof = this.#proofs.get(requestId);
     if (state.intent.providerHash !== providerKey(provider) || (proof && proof.provider.deref() !== provider)) throw conflict();
+    this.#retireFailed(state);
     if (state.intent.mode === 'external' || state.stage === 'pre_submit_failed' || state.stage === 'intent'
       || state.results.length === state.intent.slots.length) return view(state);
     const answer = await this.#wait(requestId, () => provider.lookup(requestId));
@@ -319,7 +336,8 @@ export class BillingLedger {
       return view(this.#append(requestId, { kind: 'pre_submit_failed' }).state);
     }
     this.#append(requestId, { kind: 'submitted' });
-    if (recovery) this.#proofs.set(requestId, { fingerprint, recovery, provider: new WeakRef(provider), successes: new Map() });
+    if (recovery) this.#proofs.set(requestId, { fingerprint, recovery, provider: new WeakRef(provider),
+      remaining: new Set(slots), successes: new Map() });
     const answer = await this.#wait(requestId, () => provider.submit(prepared), options.onTimeout);
     return answer ?? this.reconcile(requestId, provider);
   }

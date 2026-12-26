@@ -2,9 +2,8 @@ import { readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { projectPaths } from '../../desktop/platform';
-import { publishOnce } from './atomic-file';
+import { publishOnce, readPublished } from './atomic-file';
 import { digest } from './agents/store';
-import { readSafe } from './project';
 import { contentVersion, region, type Project } from './selection';
 
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
@@ -29,18 +28,17 @@ export function gallery(workspace: string, project: Project) {
     if (!(await publishOnce(await path(id, extension), bytes)).equals(bytes)) throw new Error('Slot conflict');
   }
   async function load(id: string) {
-    const entry = receipt.parse(JSON.parse((await readSafe(await path(id, '.json'))).toString()));
+    const entry = receipt.parse(JSON.parse((await readPublished(await path(id, '.json'))).toString()));
     if (entry.id !== id) throw new Error('Wrong slot');
     return entry;
   }
-  async function image(id: string) {
-    const record = await load(id);
-    const bytes = await readSafe(await path(id, '.png'));
-    if (digest(bytes) !== record.hash) throw new Error('Candidate changed');
+  async function verifiedImage(id: string, sha256: string) {
+    const bytes = await readPublished(await path(id, '.png'));
+    if (digest(bytes) !== sha256) throw new Error('Candidate changed');
     return bytes;
   }
   return {
-    image,
+    async image(id: string) { return verifiedImage(id, (await load(id)).hash); },
     async register(raw: Candidate, bytes: Buffer) {
       const entry = receipt.parse(raw);
       if (digest(bytes) !== entry.hash) throw new Error('Invalid result');
@@ -60,7 +58,7 @@ export function gallery(workspace: string, project: Project) {
         const id = /^candidate-([a-f0-9-]{36})\.json$/.exec(name)?.[1];
         if (!id) continue;
         const record = await load(id);
-        const reviewHash = await readSafe(await path(id, '.review')).then(data => hash.parse(data.toString()), err => {
+        const reviewHash = await readPublished(await path(id, '.review')).then(data => hash.parse(data.toString()), err => {
           if (err.code !== 'ENOENT') throw err;
         });
         records.push({ ...record, adopted: id === chosen(board), stale: record.base !== current,
@@ -68,8 +66,9 @@ export function gallery(workspace: string, project: Project) {
       }
       return records.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     },
-    async adopt(id: string, version: string, active: () => boolean) {
+    async adopt(id: string, version: string, active: () => boolean, reservedHash: string) {
       const record = await load(id);
+      if (record.hash !== reservedHash) throw new Error('Changed candidate');
       const board = await project.snapshot();
       if (contentVersion(board) !== record.base || chosen(board) === id) throw new Error('Stale candidate');
       const source = board.blocks.find(b => b.blockId === record.inputs[0]?.id);
@@ -77,8 +76,8 @@ export function gallery(workspace: string, project: Project) {
       for (const input of record.inputs) {
         if (digest(await project.readAsset(input.assetId, false)) !== input.source) throw new Error('Changed source');
       }
-      return project.apply(version, { kind: 'import', adoption: id,
-        bytes: (await image(id)).toString('base64'), name: '已采纳 · AI 生成',
+      return project.apply(version, { kind: 'import', adoption: id, expectedHash: reservedHash,
+        bytes: (await verifiedImage(id, reservedHash)).toString('base64'), name: '已采纳 · AI 生成',
         position: { x: Math.max(...board.blocks.map(b => b.position.x + b.size.width)) + 48, y: source.position.y },
       }, active);
     },

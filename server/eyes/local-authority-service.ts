@@ -6,8 +6,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { publishExecutionEvent } from '../execution-events';
 import { createSession } from './session';
-import { lstat, readFile, readdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { PublicationPending } from './atomic-file';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
 import { emptyPluginProfileStateV1, PluginRuntimeHost } from '@retake-tools/plugin-runtime';
@@ -15,7 +15,7 @@ import sharp from 'sharp';
 import { withSnapshotDigest } from '../../src/core/installedRuntimeRegistry';
 import { rendererFile } from '../../desktop/platform';
 import { handleLocalRead, sendJson, writeNdjson } from './local-api';
-import { canvasEdit, readSafe } from './project';
+import { canvasEdit, NewerBoard } from './project';
 import { allowedRoute, candidateCommand, boardId, executionId, projectId, sessionHeader, staticType } from './routes';
 
 import { AuthorityError, guardCommand, parse, type Principal } from './authority/command-guard';
@@ -57,6 +57,9 @@ function reject(res: ServerResponse, error: unknown) {
   const code = (error as NodeJS.ErrnoException)?.code;
   // Never serialize an exception, validation input or adapter-supplied message.
   if (code === 'ENOSPC') return sendJson(res, { code, error: '空间不足，写入失败。请释放空间后重试。' }, 507);
+  if (error instanceof NewerBoard) return sendJson(res, { code: 'read_only_schema', error: '新版画板只读，请使用新版打开。' }, 403);
+  if (error instanceof PublicationPending) return sendJson(res,
+    { code: 'publication_pending', error: '版本发布待核实，已暂停写入。请重开核对。' }, 503);
   const issue = error instanceof AuthorityError ? error : error instanceof z.ZodError || error instanceof SyntaxError
     ? new AuthorityError('invalid_input', '请核对命令和参数') : forbidden();
   sendJson(res, { code: issue.code, error: issue.message }, 403);
@@ -85,40 +88,18 @@ async function scopedCommand(req: IncomingMessage, limit: number) {
   return input?.projectId === projectId && input.boardId === boardId ? input : undefined;
 }
 
-// The editable project reader only understands v1. Never pass newer JSON to
-// the renderer or fall back to an older writable revision on a failed open.
-async function futureBoard(workspace: string) {
-  const active = await readSafe(join(workspace, 'workbench.json')).then(bytes =>
-    z.union([z.literal('first'), z.uuid()]).parse(JSON.parse(bytes.toString()).active), error => {
-    if (error.code !== 'ENOENT') throw error;
-    return 'first';
-  });
-  // projectPaths initializes assets. Inspect an existing head first, even
-  // when a newer writer did not leave a seed snapshot or consecutive v1 files.
-  const sheet = active === 'first' ? workspace : join(workspace, 'sheet-' + active);
-  const projects = join(sheet, 'projects');
-  const root = join(projects, projectId);
-  for (const dir of new Set([workspace, sheet, projects, root])) {
-    if (!(await lstat(dir)).isDirectory()) throw new Error('unsafe workspace');
-  }
-  const head = (await readdir(root)).filter(name => /^board-\d{10}\.json$/.test(name)).sort().at(-1);
-  const file = join(root, head ?? 'snapshot.json');
-  // The normal reader separately validates interrupted hard-link publication.
-  if ((await lstat(file)).nlink !== 1) return;
-  const data = JSON.parse((await readSafe(file)).toString());
-  const version = z.int().gt(1).safeParse(data?.schemaVersion);
-  if (version.success) return { readOnly: true, offline: true, schemaVersion: version.data, code: 'read_only_schema' };
-}
-
 export async function startAuthority(workspace: string, token: string, ttlMs?: number, runtime?: (workspace: string) => Runtime) {
   if (workspace !== process.env.EYES_WORKSPACE_ROOT) {
     throw new Error('Invalid service configuration');
   }
-  const future = await futureBoard(workspace).catch(error => {
-    if (error.code !== 'ENOENT') throw error;
-    return undefined;
+  let future: { readOnly: true; offline: true; schemaVersion?: number; code: string } | undefined;
+  const library = await openLibrary(workspace, runtime).catch(error => {
+    if (error instanceof NewerBoard) {
+      future = { readOnly: true, offline: true, schemaVersion: error.schemaVersion, code: 'read_only_schema' };
+    } else if (error instanceof PublicationPending) {
+      future = { readOnly: true, offline: true, code: 'publication_pending' };
+    } else throw error;
   });
-  const library = future ? undefined : await openLibrary(workspace, runtime);
   // No plugin loading, external tools or model discovery during shell startup.
   const bootstrap = {
     snapshot: withSnapshotDigest({
@@ -172,14 +153,16 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
       throw forbidden();
     }
     if (!library) {
+      const message = future?.code === 'publication_pending' ? '版本发布待核实，已暂停写入。请核对原稿。'
+        : '此画板由新版 EYES 保存，当前为只读模式。请使用新版打开。';
       if (req.method === 'GET' && raw === '/') {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-        return res.end('此画板由新版 EYES 保存，当前为只读模式。请使用新版打开。');
+        return res.end(message);
       }
       if (req.method === 'GET' && ['/api/local/snapshot', '/api/eyes/library', '/api/local/health'].includes(url.pathname)) {
         return sendJson(res, future);
       }
-      return sendJson(res, { code: 'read_only_schema', error: '新版画板只读，请使用新版打开。' }, 403);
+      return sendJson(res, { code: future?.code, error: message }, 403);
     }
     if (agent && (req.method !== 'POST' || !['/api/eyes/canvas', candidateCommand, '/api/eyes/generation'].includes(url.pathname))) {
       throw forbidden();

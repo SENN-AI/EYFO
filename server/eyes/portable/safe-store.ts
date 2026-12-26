@@ -341,7 +341,6 @@ async function commit(base: string, save: Save, restore: boolean) {
       await publish(base, pending, path, content, owned, save);
     }
     save.checkpoint?.('registered');
-    save.checkpoint?.('before_commit');
     check(await head(base) === current, 'stale_head');
     for (const ref of filesOf(m)) {
       check(digest(await readProjectFile(base, ref.path)) === ref.sha256, 'fingerprint_mismatch');
@@ -351,6 +350,7 @@ async function commit(base: string, save: Save, restore: boolean) {
     const stagedPath = await resolveFile(base, pending);
     const target = await resolveFile(base, 'manifest.json');
     check(await head(base) === current, 'stale_head');
+    save.checkpoint?.('before_commit');
     await rename(stagedPath, target);
   } catch (error) {
     await cleanup(base, [...owned.reverse(), ...staged.reverse()], current);

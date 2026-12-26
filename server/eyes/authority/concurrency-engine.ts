@@ -11,7 +11,7 @@ const source = target.extend({
 });
 type Source = z.infer<typeof source>;
 type Node = Source & { x: number; y: number; revisions: Record<Group | 'position', number> };
-type Run = { config: Execution; fingerprint: string; dependencies: Group[]; canceled: boolean; remaining: Set<string> };
+type Run = { config: Execution; fingerprint: string; dependencies: Group[]; canceled: boolean };
 type Candidate = Target & {
   candidateId: string; requestId: string; slot: string; sha256: string; group: Group;
   location: 'candidate' | 'unarchived'; status: 'awaiting_adoption' | 'retained' | 'adopted';
@@ -81,7 +81,7 @@ export class ConcurrencyEngine {
     if (config.rulesVersion !== node.rulesVersion || config.inputHash !== version(node, dependencies)) {
       throw new AuthorityError('stale_version', '请按最新输入和规则重新准备');
     }
-    this.#runs.set(config.requestId, { config, fingerprint, dependencies, canceled: false, remaining: new Set(config.slots) });
+    this.#runs.set(config.requestId, { config, fingerprint, dependencies, canceled: false });
     return structuredClone(config);
   }
 
@@ -101,7 +101,7 @@ export class ConcurrencyEngine {
     c.status = status;
     if (!this.#candidates.has(c.candidateId)) return;
     const run = this.#runs.get(c.requestId)!;
-    if (run.remaining.delete(c.slot) && !run.remaining.size) this.#ledger.release(c.requestId);
+    this.#ledger.retireSlot(c.requestId, run.fingerprint, c.slot);
   }
 
   #matches(run: Run) {
@@ -124,7 +124,6 @@ export class ConcurrencyEngine {
     const run = this.#runs.get(c.requestId)!;
     try {
       const receipt = BillingLedger.verifyCandidate(this.#ledger, c.requestId, run.fingerprint, c.slot, c.sha256);
-      for (const slot of receipt.failedSlots) run.remaining.delete(slot);
       if (receipt.canceled || !this.#matches(run)) this.#finish(c, 'retained');
     } catch (error) {
       this.#finish(c, 'retained');

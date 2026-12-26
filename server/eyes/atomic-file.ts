@@ -1,86 +1,191 @@
-import { randomUUID } from 'node:crypto';
-import { lstatSync, unlinkSync, type BigIntStats } from 'node:fs';
-import { link, lstat, open, readFile, readdir } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants, lstatSync, unlinkSync, type BigIntStats } from 'node:fs';
+import { link, lstat, open, readdir } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 
-// Do not yield between the last identity check and unlinking our private
-// staging name. Another reader may have already completed the same cleanup.
-function removeStage(path: string, owner: BigIntStats) {
+const same = (a: BigIntStats, b: BigIntStats) => a.isFile() && b.isFile() && a.dev === b.dev && a.ino === b.ino;
+const missing = (e: unknown) => (e as NodeJS.ErrnoException).code === 'ENOENT';
+const invalid = () => new Error('unsafe project link');
+const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.tmp$/;
+
+// Only unlink a name we own, without yielding between identity check and
+// unlink. Another reader may have just completed the same cleanup.
+function removeOwned(path: string, owner: BigIntStats, peer?: string) {
   try {
+    if (peer) {
+      const target = lstatSync(peer, { bigint: true });
+      if (!same(target, owner)) throw invalid();
+      if (target.nlink === 1n) return;
+      if (target.nlink !== 2n) throw invalid();
+    }
     const file = lstatSync(path, { bigint: true });
-    if (file.isFile() && file.dev === owner.dev && file.ino === owner.ino) unlinkSync(path);
+    if (!same(file, owner) || file.nlink !== (peer ? 2n : 1n)) throw invalid();
+    unlinkSync(path);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if (!missing(error)) throw error;
   }
 }
 
-export async function readPublished(file: string): Promise<Buffer> {
-  const stat = await lstat(file, { bigint: true });
-  if (!stat.isFile()) throw new Error('unsafe project file');
-  // A crash after link() but before removing our staging name can leave
-  // exactly two links. Only reclaim the matching temporary inode.
-  if (stat.nlink === 2n) {
+// Read from a pinned descriptor and verify that the path still names the
+// same complete file. Inspection alone never cleans up a staging name.
+export async function inspectPublished(file: string, expected?: BigIntStats) {
+  const owner = await lstat(file, { bigint: true });
+  if (!owner.isFile() || (expected && !same(owner, expected))) throw invalid();
+  let stage: string | undefined;
+  if (owner.nlink === 2n) {
     const prefix = '.' + basename(file) + '.';
     for (const name of await readdir(dirname(file))) {
-      if (!name.startsWith(prefix) || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.tmp$/.test(name.slice(prefix.length))) continue;
+      if (!name.startsWith(prefix) || !uuid.test(name.slice(prefix.length))) continue;
       const path = join(dirname(file), name);
-      const other = await lstat(path, { bigint: true }).catch(error => {
-        if (error.code !== 'ENOENT') throw error;
-      });
-      if (other?.isFile() && other.nlink === 2n && other.ino === stat.ino && other.dev === stat.dev) {
-        const peer = await lstat(file, { bigint: true });
-        if (!peer.isFile() || peer.dev !== stat.dev || peer.ino !== stat.ino) throw new Error('changed project file');
-        if (peer.nlink === 2n) removeStage(path, peer);
-        break;
-      }
+      const peer = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      if (peer && peer.nlink === 2n && same(peer, owner)) { stage = path; break; }
     }
   }
-  const current = await lstat(file, { bigint: true });
-  if (current.nlink !== 1n || current.dev !== stat.dev || current.ino !== stat.ino) {
-    throw new Error('unsafe project link');
-  }
-  return readFile(file);
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = await handle.stat({ bigint: true });
+    if (!same(before, owner) || !(before.nlink === 1n || (before.nlink === 2n && stage))) throw invalid();
+    const bytes = await handle.readFile();
+    const current = await lstat(file, { bigint: true });
+    if (!same(current, owner) || current.size !== BigInt(bytes.length) || current.mtimeNs !== before.mtimeNs ||
+      !(current.nlink === 1n || (current.nlink === 2n && stage))) throw invalid();
+    return { bytes, owner: current, stage: current.nlink === 2n ? stage : undefined };
+  } finally { await handle.close(); }
 }
 
-// Publish a complete, verified file without replacing a concurrent winner.
-// Unlike rename(), link() fails if the destination already exists. On a
-// filesystem without hard links we fail closed instead of copying in place.
-export async function publishOnce(file: string, bytes: Buffer, canPublish?: () => boolean): Promise<Buffer> {
-  try {
-    return await readPublished(file);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+export async function readPublished(file: string, expected?: BigIntStats, contents?: Buffer): Promise<Buffer> {
+  const checked = await inspectPublished(file, expected);
+  if (contents && !checked.bytes.equals(contents)) throw new Error('publication mismatch');
+  if (!checked.stage) return checked.bytes;
+  removeOwned(checked.stage, checked.owner, file);
+  const final = await inspectPublished(file, checked.owner);
+  if (final.stage || !final.bytes.equals(checked.bytes)) throw invalid();
+  return final.bytes;
+}
+
+export class PublicationPending extends Error {
+  constructor() { super('publication requires reconciliation'); }
+}
+
+const journal = (file: string) => join(dirname(file), '.' + basename(file) + '.pending');
+const proof = (owner: BigIntStats, data: Buffer, stage: string, pid: number) => Buffer.from(JSON.stringify({
+  pid, stage, dev: String(owner.dev), ino: String(owner.ino), sha256: createHash('sha256').update(data).digest('hex'),
+}));
+
+type Inspection = Awaited<ReturnType<typeof inspectPublished>>;
+
+async function pendingBoard(file: string) {
+  const record = await inspectPublished(journal(file)).catch(error => {
+    if (!missing(error)) throw error;
+  });
+  if (!record) return;
+  let fields;
+  try { fields = JSON.parse(record.bytes.toString()); } catch { throw new PublicationPending(); }
+  const { pid, stage } = fields ?? {};
+  const prefix = '.' + basename(file) + '.';
+  if (record.stage || typeof stage !== 'string' || !stage.startsWith(prefix) || !uuid.test(stage.slice(prefix.length))
+    || !Number.isSafeInteger(pid) || pid < 1) throw new PublicationPending();
+  return {
+    pid, stage: join(dirname(file), stage), owner: record.owner,
+    matches: (item: Inspection) => record.bytes.equals(proof(item.owner, item.bytes, stage, pid)),
+  };
+}
+
+// A crash before link must not permanently reserve an empty slot. Never
+// steal a live writer's record or unlink an unverified staging name.
+async function reclaimInterruptedWrite(file: string, processExists: (pid: number) => boolean) {
+  const pending = await pendingBoard(file);
+  if (!pending) return;
+  if (processExists(pending.pid)) throw new Error('busy board');
+  const staged = await inspectPublished(pending.stage);
+  if (staged.stage || !pending.matches(staged) || lstatSync(file, { throwIfNoEntry: false })) throw new PublicationPending();
+  removeOwned(journal(file), pending.owner);
+  removeOwned(pending.stage, staged.owner);
+}
+
+// Validate the receipt without changing anything, before parsing the board or
+// creating assets. Only a supported, validated head can finish reconciliation.
+export async function checkBoardPublication(file: string, inspected: Inspection) {
+  const pending = await pendingBoard(file);
+  if (pending && (!pending.matches(inspected) || (inspected.stage && inspected.stage !== pending.stage))) {
+    throw new PublicationPending();
   }
-  const staged = join(dirname(file), `.${basename(file)}.${randomUUID()}.tmp`);
-  const handle = await open(staged, 'wx', 0o600);
+  return async (verifyAssets: () => Promise<void>) => {
+    try {
+      if (pending || inspected.stage) await verifyAssets();
+      await readPublished(file, inspected.owner, inspected.bytes);
+      if (pending) removeOwned(journal(file), pending.owner);
+    } catch (error) {
+      if (pending) throw new PublicationPending();
+      throw error;
+    }
+  };
+}
+
+async function stageFile(file: string, bytes: Buffer) {
+  const handle = await open(file, 'wx', 0o600);
   let owner: BigIntStats | undefined;
-  let published = false;
   try {
     try {
       owner = await handle.stat({ bigint: true });
       await handle.writeFile(bytes);
       await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    if (!(await readFile(staged)).equals(bytes)) throw new Error('incomplete staged file');
+    } finally { await handle.close(); }
+    const stored = await inspectPublished(file, owner);
+    if (stored.stage || !stored.bytes.equals(bytes)) throw new Error('incomplete staged file');
+    return owner;
+  } catch (error) {
+    if (owner) removeOwned(file, owner);
+    throw error;
+  }
+}
+
+// Publish without replacing a concurrent winner. A board is the only pointer
+// to a new official version, so reserve its reconciliation record before link.
+export async function publishOnce(file: string, bytes: Buffer, canPublish?: () => boolean,
+  board?: { verifyInputs(): Promise<void>; processExists(pid: number): boolean }): Promise<Buffer> {
+  if (board) {
+    if (lstatSync(file, { throwIfNoEntry: false })) throw new Error('stale version');
+    await reclaimInterruptedWrite(file, board.processExists);
+  } else {
+    try { return await readPublished(file); }
+    catch (error) { if (!missing(error)) throw error; }
+  }
+  const staged = join(dirname(file), `.${basename(file)}.${randomUUID()}.tmp`);
+  const owner = await stageFile(staged, bytes);
+  let pending: BigIntStats | undefined;
+  let linked = false;
+  try {
+    if (board) pending = await stageFile(journal(file), proof(owner, bytes, basename(staged), process.pid));
+    await board?.verifyInputs();
+    const current = await lstat(staged, { bigint: true });
+    if (!same(current, owner) || current.nlink !== 1n || (canPublish && !canPublish())) throw new Error('stale version');
     try {
-      const info = await lstat(staged, { bigint: true });
-      if (!info.isFile() || info.nlink !== 1n || info.ino !== owner.ino || info.dev !== owner.dev ||
-        (canPublish && !canPublish())) throw new Error('stale version');
       await link(staged, file);
-      published = true;
+      linked = true;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      if (board || (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      return await readPublished(file);
+    }
+    if (!pending) return await readPublished(file, owner, bytes);
+    // A transient cleanup failure can only commit after a fresh read proves
+    // the linked head and its assets. Otherwise keep the receipt for restart.
+    const receipt = pending;
+    const finish = async () => {
+      await board?.verifyInputs();
+      const stored = await readPublished(file, owner, bytes);
+      removeOwned(journal(file), receipt);
+      return stored;
+    };
+    try { return await finish(); }
+    catch {
+      try { return await finish(); }
+      catch { throw new PublicationPending(); }
     }
   } finally {
-    try {
-      if (owner) removeStage(staged, owner);
-    } catch (error) {
-      // Once linked, the new version is committed. The next read can finish
-      // cleanup of the matching staging peer, including after a process crash.
-      if (!published) throw error;
+    if (!linked) {
+      if (pending) removeOwned(journal(file), pending);
+      removeOwned(staged, owner);
     }
   }
-  return published ? bytes : readPublished(file);
 }

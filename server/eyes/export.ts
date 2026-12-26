@@ -47,6 +47,14 @@ export async function exportPng(workspace: string, project: Project, image: (id:
   const id = chosen(board);
   if (target === 'adopted' && !id) throw new Error('No selection');
   const bytes = target === 'adopted' ? await image(id!) : await render(project);
+  if (target === 'adopted') {
+    const sha256 = digest(bytes);
+    const expected = (board.board as { selectedCandidateSha256?: string }).selectedCandidateSha256;
+    const asset = board.assets.find(a => (a as { sha256?: string }).sha256 === sha256);
+    if ((expected && expected !== sha256) || !asset || !(await project.readAsset(asset.assetId, false)).equals(bytes)) {
+      throw new Error('Changed adopted image');
+    }
+  }
   const { format, width, height } = await sharp(bytes).metadata();
   const dir = exportFolder(workspace);
   await mkdir(dir, { recursive: true, mode: 0o700 });

@@ -9,7 +9,7 @@ import { AgentHub, AgentStore, codexAdapters, discover, discoverCodex } from './
 import { agyUnderstanding } from './agents/agy';
 import { approvalFor, type ExecutionAdapter, type Request, type Run, type UnderstandingAdapter } from './agents/hub';
 import { digest } from './agents/store';
-import { publishOnce } from './atomic-file';
+import { PublicationPending, publishOnce } from './atomic-file';
 import { gallery, type Candidate } from './candidates';
 import { readSafe } from './project';
 import { boardId, projectId } from './routes';
@@ -46,6 +46,7 @@ const command = z.discriminatedUnion('operation', [
   z.strictObject({ ...common, operation: z.literal('adopt'), id: z.uuid(), version: z.string() }),
 ]);
 const model = 'gpt-6.3-astra';
+const outputFormat = 'png';
 const visionModel = (reader: string) => reader === 'agy-understanding' ? 'gemini-4-neon' : model;
 const challenge = '按附件顺序识别每张图片中心图形的颜色和形状。仅返回两行，每行一个中文颜色加形状，不加编号或标点。';
 const opinion = (text: string) => text.trim().slice(0, 1200)
@@ -279,7 +280,7 @@ export function generationService(workspace: string, project: Project, factory =
           check();
           return candidate.fingerprint === scope.fingerprint ? scope.fingerprint : undefined;
         });
-        hub.registerExecution({ ...writer, generate: turn => writer.generate({ ...turn, submitted() {
+        hub.registerExecution({ ...writer, outputFormat, generate: turn => writer.generate({ ...turn, submitted() {
           check();
           turn.submitted();
         } }) });
@@ -291,7 +292,7 @@ export function generationService(workspace: string, project: Project, factory =
           const bytes = await readSafe(file);
           await recovery.inspect({ bytes, baseline, sha256: output.hash });
           const clean = recovery.candidate(output.hash);
-          if ((await sharp(clean.bytes).metadata()).format !== 'png') throw unsupported();
+          if ((await sharp(clean.bytes).metadata()).format !== outputFormat) throw unsupported();
           await candidates.register({ schemaVersion: 1, id: slot, createdAt: new Date().toISOString(), base,
             inputs: [], intent, execution, ...output, reviewInput: output.hash, reader: input.reader,
             writer: input.writer }, clean.bytes);
@@ -391,7 +392,7 @@ export function generationService(workspace: string, project: Project, factory =
           } };
         }
         hub.registerUnderstanding({ ...pair.reader, analyze: turn => pair.reader.analyze(checked(turn)) });
-        hub.registerExecution({ ...pair.writer, generate: turn => pair.writer.generate(checked(turn)) });
+        hub.registerExecution({ ...pair.writer, outputFormat, generate: turn => pair.writer.generate(checked(turn)) });
         stage = step;
         return hub.run(request);
       };
@@ -476,7 +477,7 @@ export function generationService(workspace: string, project: Project, factory =
                 const bytes = await readSafe(file);
                 await recovery.inspect({ baseline, bytes, sha256: output.hash });
                 const image = recovery.candidate(output.hash);
-                if ((await sharp(image.bytes).metadata()).format !== 'png') throw new AuthorityError('invalid_artifact', '请核对图片');
+                if ((await sharp(image.bytes).metadata()).format !== outputFormat) throw new AuthorityError('invalid_artifact', '请核对图片');
                 if (approval) {
                   engine.receiver(requestId, id, 'cli')(output.hash);
                 } else calibrationImages.set(id, output.hash);
@@ -597,9 +598,13 @@ export function generationService(workspace: string, project: Project, factory =
     let result: Board;
     try {
       if (!valid()) throw stale();
-      result = await candidates.adopt(id, version, valid);
+      result = await candidates.adopt(id, version, valid, record.hash);
     } catch (error) {
       reservation?.finish(false);
+      if (error instanceof PublicationPending) {
+        if (candidate) service.engine.cancel(candidate.requestId);
+        calibrationImages.delete(id);
+      }
       throw error;
     }
     reservation?.finish(true);

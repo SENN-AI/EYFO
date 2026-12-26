@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import fs, { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import nativeFs from 'node:fs'
+import { gallery } from '../../server/eyes/candidates.ts'
+import { openProject } from '../../server/eyes/project.ts'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,7 +16,7 @@ import { AgentStore, digest } from '../../server/eyes/agents/store.ts'
 import { ConcurrencyEngine } from '../../server/eyes/authority/concurrency-engine.ts'
 import { TamperRecovery } from '../../server/eyes/authority/tamper-recovery.ts'
 import { approve, fixture as billingFixture, providerId, submission, target } from './t08-fixtures.mjs'
-import { post } from '../../src/eyes/workbench.ts'
+import { operationError, post } from '../../src/eyes/workbench.ts'
 import { BillingLedger } from '../../server/eyes/authority/billing-ledger.ts'
 import { fileName } from '../../server/eyes/portable/path-guard.ts'
 import { openPortableProject } from '../../server/eyes/portable/project-contract.ts'
@@ -70,7 +73,7 @@ async function fixture(t) {
           await control.wait
           await mkdir(run.turn.output)
           const savedPath = join(run.turn.output, 'result.png')
-          await writeFile(savedPath, output)
+          await writeFile(savedPath, control.output ?? output)
           return { type: 'imageGeneration', eventId: randomUUID(), requestId: run.request.requestId,
             actualModel: 'unknown', savedPath, evidence: [] }
         } }
@@ -625,7 +628,7 @@ test('A21 | desktop child exits between adoption link and cleanup, only a matchi
     import { syncBuiltinESMExports } from 'node:module'
     import { openProject } from './server/eyes/project.ts'
     import { gallery } from './server/eyes/candidates.ts'
-    const [workspace, id, version, head] = process.argv.slice(1)
+    const [workspace, id, version, head, expectedHash] = process.argv.slice(1)
     const project = await openProject(workspace)
     const link = fs.link
     fs.link = async (source, target) => {
@@ -633,12 +636,13 @@ test('A21 | desktop child exits between adoption link and cleanup, only a matchi
       if (target === head) process.exit(75)
     }
     syncBuiltinESMExports()
-    await gallery(workspace, project).adopt(id, version, () => true)
+    await gallery(workspace, project).adopt(id, version, () => true, expectedHash)
     process.exit(76)
-  `, f.workspace, slot, old.board.updatedAt, head], { timeout: 20000, encoding: 'utf8' })
+  `, f.workspace, slot, old.board.updatedAt, head, digest(output)], { timeout: 20000, encoding: 'utf8' })
   assert.equal(child.status, 75, child.stderr)
   const published = await readFile(head)
   const info = await fs.lstat(head, { bigint: true })
+  assert.ok((await readdir(f.boardRoot)).includes('.' + filename + '.pending'))
   assert.equal(info.nlink, 2n)
   const temporary = (await readdir(f.boardRoot)).find(name => name.startsWith('.' + filename + '.'))
   const peer = await fs.lstat(join(f.boardRoot, temporary), { bigint: true })
@@ -650,6 +654,7 @@ test('A21 | desktop child exits between adoption link and cleanup, only a matchi
   assert.equal((await fs.lstat(head)).nlink, 1)
   assert.deepEqual(await readFile(head), published)
   assert.equal((await readdir(f.boardRoot)).includes(temporary), false)
+  assert.ok(!(await readdir(f.boardRoot)).includes('.' + filename + '.pending'))
   assert.equal(await readFile(decoy, 'utf8'), 'independent file')
   assert.deepEqual(JSON.parse(await readFile(join(f.boardRoot, 'board-0000000001.json'), 'utf8')), old)
   const unrelated = join(f.boardRoot, 'unrelated.json')
@@ -805,4 +810,363 @@ test('UI | post displays only the whitelisted 507 ENOSPC message', async t => {
     await assert.rejects(post('canvas', {}), error => error.message === message)
     stub.mock.restore()
   }
+})
+
+// Keep the private staging name busy through the whole request, as opposed
+// to merely interrupting an unlinked write. Only this fixture's names match.
+async function blockCleanup(folder, matches, request) {
+  const unlink = nativeFs.unlinkSync
+  let blocked = 0
+  try {
+    nativeFs.unlinkSync = path => {
+      if (path.startsWith(folder) && matches.test(path)) {
+        blocked++
+        throw Object.assign(Error('busy'), { code: 'EBUSY' })
+      }
+      return unlink(path)
+    }
+    syncBuiltinESMExports()
+    return await request()
+  } finally {
+    nativeFs.unlinkSync = unlink
+    syncBuiltinESMExports()
+    assert.ok(blocked > 0)
+  }
+}
+
+test('P1 | post-link failure on a .bin cannot commit the board, paired recovery permits retry and export', async t => {
+  const f = await fixture(t)
+  const old = await f.snapshot()
+  const action = { kind: 'import', name: '第二张.png', bytes: output.toString('base64'), position }
+  const asset = join(f.boardRoot, 'assets', 'img_' + digest(output).slice(0, 32) + '.bin')
+  const failed = await blockCleanup(f.boardRoot, /\.bin\..*\.tmp$/, () =>
+    f.raw(canvas, { action, version: old.board.updatedAt }))
+  assert.equal(failed.ok, false)
+  assert.deepEqual(await f.snapshot(), old)
+  assert.equal((await fs.lstat(asset)).nlink, 2)
+  assert.ok(!(await readdir(f.boardRoot)).includes('board-0000000002.json'))
+  await f.restart(true)
+  const saved = await f.edit(action)
+  assert.equal((await fs.lstat(asset)).nlink, 1)
+  const peer = join(f.boardRoot, 'assets', '.img_' + digest(output).slice(0, 32) + '.bin.' + randomUUID() + '.tmp')
+  await fs.link(asset, peer)
+  await f.restart(true)
+  const exported = await f.call('/api/eyes/export', { target: 'canvas', version: saved.board.updatedAt })
+  await sharp(join(f.workspace, 'exports', exported.name)).raw().toBuffer()
+  assert.equal((await fs.lstat(asset)).nlink, 1)
+  assert.deepEqual(await readFile(asset), output)
+})
+
+test('P1 | post-link candidate JSON cleanup failure is recoverable by status without replaying generation', async t => {
+  const f = await fixture(t)
+  const offer = await f.prepare()
+  const response = await blockCleanup(f.boardRoot, /\.candidate-.*\.json\..*\.tmp$/, () =>
+    f.raw(generation, { operation: 'confirm', approval: offer.approval }))
+  assert.equal(response.ok, false)
+  const record = join(f.boardRoot, (await readdir(f.boardRoot)).find(name => /^candidate-.*\.json$/.test(name)))
+  assert.equal((await fs.lstat(record)).nlink, 2)
+  await f.restart(true)
+  const status = await f.command('status')
+  assert.equal(status.candidates.length, 1)
+  assert.deepEqual(status.adoptable, [])
+  assert.equal((await fs.lstat(record)).nlink, 1)
+  const file = join(f.boardRoot, 'candidate-' + status.candidates[0].id + '.png')
+  await fs.link(file, join(f.boardRoot, '.candidate-' + status.candidates[0].id + '.png.' + randomUUID() + '.tmp'))
+  const bytes = await f.raw('/api/eyes/candidate/' + status.candidates[0].id + '.png')
+  assert.deepEqual(Buffer.from(await bytes.arrayBuffer()), output)
+  assert.equal((await fs.lstat(file)).nlink, 1)
+  assert.deepEqual(f.calls, ['analyze', 'create'])
+})
+
+test('P1 | candidate metadata and bytes swapped during source checks cannot change the reserved digest', async t => {
+  const f = await fixture(t)
+  await f.confirm(await f.prepare())
+  const [record] = (await f.command('status')).candidates
+  const board = await f.snapshot()
+  const project = await openProject(f.workspace)
+  const image = join(f.boardRoot, 'candidate-' + record.id + '.png')
+  const path = join(f.boardRoot, 'candidate-' + record.id + '.json')
+  const saved = await readFile(path)
+  const replacement = await png('#f12345')
+  const restore = async () => { await writeFile(path, saved); await writeFile(image, output) }
+  let swapped = false
+  const guarded = gallery(f.workspace, {
+    ...project,
+    async readAsset(...args) {
+      const bytes = await project.readAsset(...args)
+      await writeFile(path, JSON.stringify({ ...JSON.parse(saved), hash: digest(replacement) }))
+      await writeFile(image, replacement)
+      swapped = true
+      return bytes
+    },
+    async apply(...args) {
+      // Restore A before the final authorization check. The carried import
+      // bytes, not another read from the pathname, must be checked.
+      await restore()
+      return project.apply(...args)
+    },
+  })
+  try {
+    await assert.rejects(guarded.adopt(record.id, board.board.updatedAt, () => true, record.hash))
+    assert.equal(swapped, true)
+    await assert.rejects(project.apply(board.board.updatedAt, { kind: 'import', adoption: record.id,
+      expectedHash: record.hash, bytes: replacement.toString('base64'), name: 'changed', position }, () => true))
+  } finally { await restore() }
+  assert.deepEqual(await project.snapshot(), board)
+  assert.ok(!(await readdir(f.boardRoot)).includes('board-0000000002.json'))
+  assert.equal((await f.command('results'))[0].status, 'awaiting_adoption')
+})
+
+test('P2 | final reconcile failure releases the outstanding proof after an earlier success has retired', async t => {
+  const { ledger } = billingFixture(t)
+  const engine = new ConcurrencyEngine(ledger)
+  engine.register({ ...target, typography: '', background: '', rulesVersion: 'rules-1',
+    locks: { typography: false, background: false, position: false }, inheritedLock: false })
+  const input = submission()
+  input.execution.inputHash = engine.read(target).versions.background
+  input.execution.slots = ['a', 'b']
+  engine.begin(input)
+  const baseline = digest(original)
+  const recovery = new TamperRecovery(original, baseline, () => original)
+  const sha256 = digest(output)
+  await recovery.inspect({ bytes: output, sha256, baseline })
+  const provider = { ...providerId, mode: 'managed',
+    async submit() { return { requestId: 'r1', results: [{ slot: 'a', status: 'success', sha256 }] } },
+    async lookup() { return { requestId: 'r1', results: [{ slot: 'b', status: 'failed' }] } } }
+  await ledger.submit(input, approve(input), provider, { recovery })
+  engine.receiver('r1', 'a', 'cli')(sha256)
+  engine.cancel('r1')
+  assert.equal(ledger.hasLiveProof('r1'), true)
+  assert.equal((await ledger.reconcile('r1', provider)).status, 'partial_success')
+  assert.equal(ledger.hasLiveProof('r1'), false)
+  assert.equal(ledger.inspect('r1').results.length, 2)
+})
+
+for (const fault of ['asset-bytes', 'asset-identity', 'board-bytes', 'board-identity']) {
+  test('P1 | verify disk bytes and identity after link, quarantine ' + fault, async t => {
+    const f = await fixture(t)
+    const old = await f.snapshot()
+    const board = fault.startsWith('board')
+    const name = 'board-0000000002.json'
+    const head = join(f.boardRoot, name)
+    const link = fs.link
+    let injected = false
+    try {
+      fs.link = async (source, target) => {
+        await link(source, target)
+        if (board ? target !== head : !target.endsWith('.bin')) return
+        injected = true
+        if (fault.endsWith('identity')) {
+          const replacement = join(f.root, 'different-inode')
+          await writeFile(replacement, await readFile(target))
+          await fs.rename(replacement, target)
+        } else if (board) {
+          const data = JSON.parse(await readFile(target, 'utf8'))
+          data.blocks[0].data.title = 'tampered'
+          await writeFile(target, JSON.stringify(data))
+        } else await writeFile(target, original)
+      }
+      syncBuiltinESMExports()
+      const result = await f.raw(canvas, { version: old.board.updatedAt, action: {
+        kind: 'import', bytes: output.toString('base64'), name: '背景.png', position } })
+      assert.equal(injected, true)
+      if (board) await denied(result, 'publication_pending', 503)
+      else assert.equal(result.ok, false)
+    } finally { fs.link = link; syncBuiltinESMExports() }
+    assert.deepEqual(await f.snapshot(), old)
+    if (board) {
+      await denied(f.raw(canvas, { action: note, version: old.board.updatedAt }), 'publication_pending', 503)
+      const entries = await readdir(f.boardRoot)
+      assert.ok(entries.includes('.' + name + '.pending'))
+      await f.restart(true)
+      assert.deepEqual(await f.snapshot(), { readOnly: true, offline: true, code: 'publication_pending' })
+      await denied(f.raw(canvas, { action: note, version: old.board.updatedAt }), 'publication_pending')
+      assert.deepEqual(await readdir(f.boardRoot), entries)
+    } else {
+      assert.ok(!(await readdir(f.boardRoot)).includes(name))
+      await f.restart(true)
+      assert.deepEqual(await f.snapshot(), old)
+    }
+    assert.deepEqual(JSON.parse(await readFile(join(f.boardRoot, 'board-0000000001.json'), 'utf8')), old)
+  })
+}
+
+test('P1 | a damaged previously saved asset also prevents a new board or export', async t => {
+  const f = await fixture(t)
+  const old = await f.snapshot()
+  const file = join(f.boardRoot, old.assets[0].storageKey)
+  await writeFile(file, output)
+  assert.equal((await f.raw(canvas, { action: note, version: old.board.updatedAt })).ok, false)
+  assert.equal((await f.raw('/api/eyes/export', { target: 'canvas', version: old.board.updatedAt })).ok, false)
+  assert.deepEqual(await f.snapshot(), old)
+  assert.ok(!(await readdir(f.boardRoot)).includes('board-0000000002.json'))
+})
+
+for (const mode of ['verify', 'create']) {
+  test('P2 | desktop rejects a non-PNG ' + mode + ' before recording success, independent PNG re-verification works', async t => {
+    const f = await fixture(t)
+    f.verified = mode === 'create'
+    f.output = await sharp(output)[mode === 'verify' ? 'jpeg' : 'webp']().toBuffer()
+    const fields = { version: await f.version(), reader: 'agy-understanding', writer: 'codex-image-generation' }
+    const offer = mode === 'create' ? await f.prepare() : await f.command('verify-image', fields)
+    const result = await f.confirm(offer)
+    assert.equal(result.status, 'pending_verification')
+    assert.equal(f.raster(), 'pending_verification')
+    const ledger = new BillingLedger(f.root, [f.workspace])
+    assert.deepEqual(ledger.inspect(offer.requestId).results, [])
+    assert.equal(ledger.inspect(offer.requestId).status, 'pending_verification')
+    assert.equal((await f.command('status')).candidates.length, 0)
+    const receipts = await readFile(join(f.root, 'eyes-agents', 'receipts.v1.jsonl'), 'utf8')
+    assert.ok(!receipts.includes('candidate_ready'))
+    await denied(f.raw(generation, await f.plan()), 'unsupported')
+    f.output = output
+    const fresh = await f.command('verify-image', fields)
+    assert.notEqual(fresh.requestId, offer.requestId)
+    assert.equal((await f.confirm(fresh)).status, 'image_verified')
+    assert.equal(ledger.inspect(fresh.requestId).status, 'completed')
+    assert.equal(f.raster(), 'verified')
+    assert.deepEqual(f.calls, mode === 'verify' ? ['verify', 'verify'] : ['analyze', 'create', 'verify'])
+  })
+}
+
+test('P2 | corruption after registration is detected before reaching before_commit', async t => {
+  const { root, next, old } = await portable(t)
+  const stages = []
+  const saved = await savePortableProject(root, { ...next, checkpoint(stage) {
+    stages.push(stage)
+    if (stage === 'registered') nativeFs.writeFileSync(join(root, next.manifest.assets.at(-1).path), original)
+  } })
+  assert.equal(saved.ok, false)
+  assert.equal(saved.code, 'fingerprint_mismatch')
+  assert.equal(stages.at(-1), 'registered')
+  assert.ok(!stages.includes('before_commit'))
+  assert.equal((await openPortableProject(root)).manifestHash, old.manifestHash)
+})
+
+for (const kind of ['future', 'future-paired', 'unrelated']) {
+  test('P2 | switching into a ' + kind + ' sheet refuses before changing the index, directory or links', async t => {
+    const f = await fixture(t)
+    const old = await f.snapshot()
+    const change = (sheet, version, action) => f.raw('/api/eyes/library', { sheet, version, action })
+    const created = await f.call('/api/eyes/library', { sheet: 'first', version: old.board.updatedAt,
+      action: { kind: 'newSheet' } })
+    const sheet = created.library.active
+    await f.call('/api/eyes/library', { sheet, version: created.snapshot.board.updatedAt,
+      action: { kind: 'open', id: 'first' } })
+    const index = join(f.workspace, 'workbench.json')
+    const saved = await readFile(index)
+    const folder = join(f.workspace, 'sheet-' + sheet, 'projects', projectId)
+    await fs.rename(join(folder, 'assets'), join(f.root, 'unused-assets'))
+    const snapshot = join(folder, 'snapshot.json')
+    const head = join(folder, 'board-0000000001.json')
+    await fs.rename(snapshot, head)
+    if (kind !== 'unrelated') await writeFile(head, JSON.stringify({ schemaVersion: 21, opaque: apiKey }))
+    if (kind !== 'future') await fs.link(head, join(folder, kind === 'unrelated' ? 'other' :
+      '.board-0000000001.json.' + randomUUID() + '.tmp'))
+    const before = await readdir(folder)
+    const info = await fs.lstat(head, { bigint: true })
+    const content = await readFile(head)
+    const result = await change('first', old.board.updatedAt, { kind: 'open', id: sheet })
+    await denied(result, kind === 'unrelated' ? 'forbidden' : 'read_only_schema')
+    assert.deepEqual(await f.snapshot(), old)
+    assert.deepEqual(await readFile(index), saved)
+    assert.deepEqual(await readdir(folder), before)
+    assert.deepEqual(await readFile(head), content)
+    const current = await fs.lstat(head, { bigint: true })
+    assert.deepEqual([current.ino, current.nlink, current.ctimeNs], [info.ino, info.nlink, info.ctimeNs])
+    assert.deepEqual(f.calls, [])
+  })
+}
+
+test('P2 | startup with a paired newer head preserves both names, missing directories and private fields', async t => {
+  const f = await fixture(t)
+  const name = 'board-0000000001.json'
+  const head = join(f.boardRoot, name)
+  await fs.rename(join(f.boardRoot, 'assets'), join(f.root, 'old-assets'))
+  await fs.rename(join(f.boardRoot, 'snapshot.json'), join(f.root, 'old-snapshot'))
+  await writeFile(head, JSON.stringify({ schemaVersion: 10, opaque: apiKey }))
+  await fs.link(head, join(f.boardRoot, '.' + name + '.' + randomUUID() + '.tmp'))
+  const files = await readdir(f.boardRoot)
+  const info = await fs.lstat(head, { bigint: true })
+  await f.restart(true)
+  assert.deepEqual(await f.snapshot(), { readOnly: true, offline: true, schemaVersion: 10, code: 'read_only_schema' })
+  assert.deepEqual(await readdir(f.boardRoot), files)
+  assert.equal((await fs.lstat(head, { bigint: true })).ctimeNs, info.ctimeNs)
+  assert.equal((await fs.lstat(head)).nlink, 2)
+})
+
+test('P2 | desk displays the local 507 message for navigation, preferences and export without trusting server text', async t => {
+  const stub = t.mock.method(globalThis, 'fetch', async () => Response.json({ code: 'ENOSPC', error: apiKey }, { status: 507 }))
+  for (const [route, fallback] of [['library', '切换失败'], ['library', '组合未保存'], ['export', '无法导出']]) {
+    await assert.rejects(post(route, {}), error =>
+      operationError(error, fallback) === '空间不足，写入失败。请释放空间后重试。')
+    assert.equal(operationError(new Error(apiKey), fallback), fallback)
+  }
+  stub.mock.restore()
+})
+
+test('P1 | process death with a prepared receipt before link keeps the old board editable and retryable', async t => {
+  const f = await fixture(t)
+  const old = await f.snapshot()
+  const child = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+    import fs from 'node:fs/promises'
+    import { syncBuiltinESMExports } from 'node:module'
+    import { openProject } from './server/eyes/project.ts'
+    const project = await openProject(process.argv[1])
+    const link = fs.link
+    fs.link = async (source, target) => {
+      if (target.endsWith('board-0000000002.json')) process.exit(77)
+      await link(source, target)
+    }
+    syncBuiltinESMExports()
+    await project.apply(process.argv[2], JSON.parse(process.argv[3]), () => true)
+    process.exit(78)
+  `, f.workspace, old.board.updatedAt, JSON.stringify(note)], { timeout: 20000, encoding: 'utf8' })
+  assert.equal(child.status, 77, child.stderr)
+  const after = await readdir(f.boardRoot)
+  assert.ok(after.includes('.board-0000000002.json.pending'))
+  assert.ok(!after.includes('board-0000000002.json'))
+  await f.restart(true)
+  assert.deepEqual(await f.snapshot(), old)
+  const saved = await f.edit(note)
+  assert.equal(saved.blocks[1].data.body, note.text)
+  const files = await readdir(f.boardRoot)
+  assert.ok(files.includes('board-0000000002.json'))
+  assert.ok(!files.some(name => name.includes('.pending') || name.endsWith('.tmp')))
+})
+
+test('P1 | blocked board cleanup suspends writes and adoption until restart reconciles the saved hash', async t => {
+  const f = await fixture(t)
+  const old = await f.snapshot()
+  await f.confirm(await f.prepare())
+  const [{ slot }] = await f.command('results')
+  const failed = await blockCleanup(f.boardRoot, /\.board-0000000002\.json\..*\.tmp$/, () =>
+    f.raw(generation, { operation: 'adopt', version: old.board.updatedAt, id: slot }))
+  await denied(failed, 'publication_pending', 503)
+  assert.deepEqual(await f.snapshot(), old)
+  assert.deepEqual((await f.command('status')).adoptable, [])
+  assert.equal((await f.command('results'))[0].status, 'retained')
+  await denied(f.raw(canvas, { action: note, version: old.board.updatedAt }), 'publication_pending', 503)
+  await f.restart(true)
+  const reconciled = await f.snapshot()
+  assert.equal(reconciled.board.selectedCandidateId, slot)
+  assert.equal(reconciled.assets.at(-1).sha256, digest(output))
+  assert.ok(!(await readdir(f.boardRoot)).some(name => name.endsWith('.pending') || name.endsWith('.tmp')))
+  assert.deepEqual(f.calls, ['analyze', 'create', 'review'])
+})
+
+test('P1 | adopted export checks the pinned image even if a different valid asset replaces both gallery files', async t => {
+  const f = await fixture(t)
+  await f.confirm(await f.prepare())
+  const [{ slot }] = await f.command('results')
+  const saved = await f.command('adopt', { id: slot, version: await f.version() })
+  assert.equal(saved.board.selectedCandidateSha256, digest(output))
+  const path = join(f.boardRoot, 'candidate-' + slot + '.json')
+  const record = JSON.parse(await readFile(path, 'utf8'))
+  await writeFile(path, JSON.stringify({ ...record, hash: digest(original) }))
+  await writeFile(join(f.boardRoot, 'candidate-' + slot + '.png'), original)
+  await f.restart(true)
+  const response = await f.raw('/api/eyes/export', { target: 'adopted', version: saved.board.updatedAt })
+  assert.equal(response.status, 403)
+  assert.ok(!(await readdir(f.workspace)).includes('exports'))
 })
