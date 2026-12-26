@@ -38,6 +38,7 @@
       "docs/plan/EYES-Electron-v1.2.md": "EYFO 原有开发规划",
       "docs/plan/EYES-Electron-v1.2.pdf": "EYFO 原有规划 PDF",
       "docs/plan/EYES-Electron-v1.2.xlsx": "EYFO 原有验收台账",
+      "docs/a01-mac.md": "T01 原版与 EYES 的 Mac 冷构建命令、退出码和交接记录",
       "docs/upstream-baseline.json": "T01 来源、版本、改动与归属清单",
       "desktop/main.cjs": "最小主进程，启动就绪后退出",
       "desktop/platform/index.ts": "支持的平台与架构类型",
