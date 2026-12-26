@@ -1713,8 +1713,11 @@ test('Works | a second crash during recovery leaves the HTTP preview intact and 
   assert.ok(restored.verified)
   assert.equal(restored.head, work.head)
   const copies = (await readdir(base)).filter(name => ![work.id, legacy, leftover].includes(name))
-  assert.equal(copies.length, 1)
-  const project = await openPortableProject(join(base, copies[0]))
+  assert.equal(copies.length, 2)
+  const receipt = copies.find(name => /^\.published-[a-f0-9]{24}$/.test(name))
+  assert.ok(receipt)
+  assert.equal((await readFile(join(base, receipt), 'utf8')).slice(0, 24), receipt.slice('.published-'.length))
+  const project = await openPortableProject(join(base, copies.find(name => name !== receipt)))
   assert.deepEqual(project.issues, [])
   assert.equal(project.manifestHash, work.head)
   assert.deepEqual(await readdir(stage), interrupted)
@@ -1735,11 +1738,16 @@ test('Works | recovery rejects a divergent history, changed assets or moved lock
   const original = join(base, poster.id)
   const copy = join(base, digest('restore:' + poster.id + ':' + poster.head).slice(0, 24))
   await fs.cp(original, copy, { recursive: true })
+  await writeFile(join(original, '.eyes-99999-' + poster.head + '.pending'), 'interrupted')
+  // An incomplete, unedited copy without a publication receipt proves no handoff.
+  const asset = join(copy, (await openPortableProject(copy)).manifest.assets[0].path)
+  await fs.rename(asset, join(f.root, 'unfinished.bin'))
+  assert.equal((await f.call(works + query)).poster.code, 'pending')
+  await fs.rename(join(f.root, 'unfinished.bin'), asset)
   // Exercise the prefix checks even when the copy has a later valid version.
   await (await openPoster(copy)).select('A')
   const advanced = await openPortableProject(copy)
   assert.equal(advanced.manifest.versions.length, poster.versions + 1)
-  await writeFile(join(original, '.eyes-99999-' + poster.head + '.pending'), 'interrupted')
   for (const change of [
     next => { next.history[0].runId = randomUUID() },
     next => { next.assets[0].originalName = '其他.png' },
@@ -1802,3 +1810,106 @@ for (const name of ['exports', 'eyes-templates', 'eyes-preferences']) {
     })
   }
 }
+
+for (const code of ['newer_schema', 'relocate_asset']) {
+  test('Works | published recovery remains authoritative after edit, ' + code + ' and restart', async t => {
+    const f = await fixture(t)
+    await f.restart(true)
+    const save = action => f.call(works, command(action))
+    await save({ op: 'init' })
+    const { poster } = await save({ op: 'poster' })
+    const base = join(f.workspace, 'works')
+    const source = join(base, poster.id)
+    const original = await readFile(join(source, 'manifest.json'))
+    const preview = works + '/' + poster.id + '/preview.png' + query
+    const oldImage = Buffer.from(await (await f.raw(preview)).arrayBuffer())
+    await writeFile(join(source, '.eyes-99999-' + poster.head + '.pending'), original)
+    const recover = { op: 'recover', kind: 'poster', head: poster.head }
+    const restored = (await save(recover)).poster
+    const selected = (await save({ op: 'select', slot: 'A', head: restored.head })).poster
+    const edited = (await save({ op: 'title', text: '静享每一刻', head: selected.head })).poster
+    const latest = Buffer.from(await (await f.raw(preview)).arrayBuffer())
+    assert.notDeepEqual(latest, oldImage)
+    const copy = join(base, digest('restore:' + poster.id + ':' + poster.head).slice(0, 24))
+    const file = join(copy, 'manifest.json')
+    const { manifest, manifestHash } = await openPortableProject(copy)
+    assert.equal(manifestHash, edited.head)
+    assert.deepEqual(latest, await readFile(join(copy, manifest.versions.at(-1).preview.path)))
+    if (code === 'newer_schema') {
+      // A future editor is only obliged to retain the T28 preview envelope.
+      const { projectId, currentVersionId, versions } = manifest
+      await writeFile(file, JSON.stringify({ schemaVersion: 7, projectId, currentVersionId,
+        versions: versions.map(({ versionId, preview }) => ({ versionId, preview })), futureFields: ['opaque'] }))
+    } else {
+      await fs.rename(join(copy, manifest.assets[0].path), join(f.root, 'displaced.bin'))
+    }
+    const before = await readFile(file)
+    const names = await readdir(base)
+    await f.restart(true)
+    const status = (await f.call(works + query)).poster
+    assert.equal(status.code, code)
+    assert.equal(status.id, poster.id)
+    assert.ok(status.readOnly && status.hasPreview && !status.canRecover)
+    if (code === 'newer_schema') {
+      assert.equal(status.schemaVersion, 7)
+      assert.ok(!JSON.stringify(status).includes('opaque'))
+    } else {
+      assert.equal(status.head, edited.head)
+      assert.equal(status.text, edited.text)
+    }
+    const res = await f.raw(preview)
+    assert.equal(res.status, 200)
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), latest)
+    for (const action of [recover, { ...recover, head: edited.head },
+      { op: 'title', head: edited.head, text: '自在听见世界' },
+      { op: 'export', kind: 'poster', head: edited.head }]) {
+      await denied(f.raw(works, command(action)),
+        code === 'relocate_asset' && action === recover ? 'stale_version' : 'forbidden')
+    }
+    assert.deepEqual(await readFile(file), before)
+    assert.deepEqual(await readFile(join(source, 'manifest.json')), original)
+    assert.deepEqual(await readdir(base), names)
+    assert.deepEqual(f.calls, [])
+  })
+}
+
+test('Works | only a published directory may use a minimal future header, legacy upgrades need intact ancestry', async t => {
+  const f = await fixture(t)
+  await f.restart(true)
+  const save = action => f.call(works, command(action))
+  await save({ op: 'init' })
+  const { infographic: work } = await save(diagram)
+  const base = join(f.workspace, 'works')
+  const source = join(base, work.id)
+  await writeFile(join(source, '.eyes-99999-' + work.head + '.pending'), 'interrupted')
+  await save({ op: 'recover', kind: 'infographic', head: work.head })
+  await save({ ...diagram, slots: 6, head: work.head })
+  const copy = join(base, digest('restore:' + work.id + ':' + work.head).slice(0, 24))
+  const { manifest } = await openPortableProject(copy)
+  const { projectId, currentVersionId, versions } = manifest
+  const file = join(copy, 'manifest.json')
+  const header = { schemaVersion: 9, projectId, currentVersionId,
+    versions: versions.map(({ versionId, preview }) => ({ versionId, preview })) }
+  await writeFile(file, JSON.stringify({ ...header, projectId: randomUUID() }))
+  const state = async () => (await f.call(works + query)).infographic
+  assert.equal((await state()).code, 'pending')
+  // A different directory at the same path cannot use the real receipt.
+  await fs.rename(copy, join(f.root, 'detached'))
+  await fs.cp(join(f.root, 'detached'), copy, { recursive: true })
+  await writeFile(file, JSON.stringify(header))
+  await f.restart(true)
+  assert.equal((await state()).code, 'pending')
+  // Releases before receipts have only the protected prefix as evidence.
+  const upgraded = { ...manifest, schemaVersion: 9, futureFields: ['opaque'] }
+  const divergent = structuredClone(upgraded)
+  divergent.history[0].runId = randomUUID()
+  await writeFile(file, JSON.stringify(divergent))
+  assert.equal((await state()).code, 'pending')
+  await writeFile(file, JSON.stringify(upgraded))
+  await f.restart(true)
+  assert.equal((await state()).code, 'newer_schema')
+  const response = await f.raw(works + '/' + work.id + '/preview.png' + query)
+  assert.equal(response.status, 200)
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), await readFile(join(copy, versions.at(-1).preview.path)))
+  assert.deepEqual(f.calls, [])
+})

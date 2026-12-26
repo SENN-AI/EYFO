@@ -12,7 +12,7 @@ import { bundledFace, loadPosterFont } from './design/font';
 import { designSchema, slotBindingsOf, type Design } from './design/schema';
 import { exportInfographic, type InfographicInput } from './infographic';
 import { bindDirectory, check, fileName, projectRoot, readProjectFile, withProjectBoundary } from './portable/path-guard';
-import { digest, openPortableProject, type Manifest } from './portable/project-contract';
+import { digest, loadManifest, openPortableProject, type Manifest } from './portable/project-contract';
 import { assertContinuation, recoverToDirectory, savePortableProject } from './portable/safe-store';
 import { generatePosters, openPoster } from './poster';
 import { createProject, createRegion, preferenceLibrary } from './preferences';
@@ -49,7 +49,8 @@ async function readWork(root: string, sheet: string, kind: Kind) {
   const opened = await openPortableProject(root);
   if (opened.readOnly) {
     const preview = 'previewBytes' in opened ? opened.previewBytes : undefined;
-    return { root, future: true, preview, summary: { kind, readOnly: true, code: 'newer_schema',
+    const projectId = 'projectId' in opened ? opened.projectId : undefined;
+    return { root, future: true, preview, projectId, summary: { kind, readOnly: true, code: 'newer_schema',
       hasPreview: !!preview, canRecover: false, schemaVersion: opened.schemaVersion } } as const;
   }
   const { manifest, manifestHash: head } = opened;
@@ -71,6 +72,15 @@ async function readWork(root: string, sheet: string, kind: Kind) {
   return { root, future: false, manifest, version, design, summary, template } as const;
 }
 type Work = Extract<Awaited<ReturnType<typeof readWork>>, { future: false }>;
+
+// Keep the receipt outside the portable project. It is inert until the
+// verified staging directory itself is renamed into this exact slot.
+async function recoveryReceipt(source: Work, directory: string, destination = directory) {
+  const { dev, ino } = await lstat(directory, { bigint: true });
+  const hash = digest([basename(source.root), source.summary.head, source.manifest.projectId,
+    basename(destination), dev, ino].join(':'));
+  return { name: '.published-' + hash.slice(0, 24), bytes: Buffer.from(hash) };
+}
 
 function widthId(index: number) {
   // A revoked preference is immutable. Each new explicit opt-in gets the
@@ -273,7 +283,7 @@ export function desktopWorks(workspace: string) {
           let current: Work = opened;
           const visited = new Set([basename(root)]);
           while (true) {
-            let next: Work | undefined;
+            let next: Awaited<ReturnType<typeof readWork>> | undefined;
             for (const name of (await recoverySlots(current)).names) {
               if (visited.has(name)) continue;
               visited.add(name);
@@ -282,16 +292,41 @@ export function desktopWorks(workspace: string) {
               try {
                 const copy = join(base, name);
                 if (!await directory(copy)) continue;
+                const verify = bindDirectory(copy);
+                const receipt = await recoveryReceipt(current, copy);
+                const published = (await readProjectFile(base, receipt.name).catch(missing))?.equals(receipt.bytes);
                 const candidate = await readWork(copy, sheet, kind);
-                if (candidate.future || candidate.summary.code === 'relocate_asset') continue;
-                assertContinuation(current.manifest, candidate.manifest);
-                if (current.manifest.versions.length === candidate.manifest.versions.length &&
-                  !isDeepStrictEqual(current.manifest, candidate.manifest)) continue;
+                if (candidate.future) {
+                  if (candidate.projectId && candidate.projectId !== current.manifest.projectId) continue;
+                  if (!published) {
+                    // Pre-receipt upgrades can prove origin only by retaining
+                    // the whole protected prefix. Never open them for editing.
+                    const bytes = await readProjectFile(copy, 'manifest.json');
+                    const header = loadManifest(bytes);
+                    if (!header.readOnly || !('preview' in header) || !candidate.preview ||
+                      header.preview.sha256 !== digest(candidate.preview)) continue;
+                    assertContinuation(current.manifest, JSON.parse(bytes.toString()));
+                  }
+                } else {
+                  assertContinuation(current.manifest, candidate.manifest);
+                  if (current.manifest.versions.length === candidate.manifest.versions.length) {
+                    if (!isDeepStrictEqual(current.manifest, candidate.manifest)) continue;
+                    if (!published && candidate.summary.code === 'relocate_asset') continue;
+                  }
+                }
+                verify();
+                // A legacy slot has no receipt. Prefer an attested publication
+                // over any other matching directory, regardless of sort order.
+                if (!published) {
+                  next ??= candidate;
+                  continue;
+                }
                 next = candidate;
                 break;
               } catch { parent(); }
             }
             if (!next) return current;
+            if (next.future || next.summary.code === 'relocate_asset') return next;
             current = next;
           }
         }
@@ -381,6 +416,10 @@ export function desktopWorks(workspace: string) {
                   check(!copy.future && copy.summary.verified && copy.summary.head === result.head &&
                     isDeepStrictEqual(copy.manifest, work.manifest), 'invalid_recovery');
                   if (kind === 'poster') await poster(copy);
+                  const receipt = await recoveryReceipt(work, stage, destination);
+                  const canPublish = () => { target(); return live(); };
+                  const saved = await publishOnce(join(base, receipt.name), receipt.bytes, canPublish);
+                  check(saved.equals(receipt.bytes), 'invalid_recovery');
                   check(digest(await readProjectFile(root, 'manifest.json')) === action.head, 'stale_head');
                   check(!await lstat(destination).catch(missing), 'destination_not_empty');
                   target();
