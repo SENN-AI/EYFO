@@ -1,0 +1,247 @@
+import { createHash } from 'node:crypto';
+import { readdir } from 'node:fs/promises';
+import sharp from 'sharp';
+import { z } from 'zod';
+import { designSchema, hash, id } from './font-guard';
+import { check, distinctPaths, fileName, portablePath, PortableError, projectRoot, readProjectFile } from './path-guard';
+
+const name = z.string().min(1).max(512);
+const fileRef = z.strictObject({ path: name, sha256: hash });
+const asset = fileRef.extend({ assetId: id, originalName: name });
+const template = z.strictObject({
+  templateId: id, templateVersion: z.int().positive(), slots: z.array(id),
+  feedback: z.boolean(), aspectRatio: z.number().positive(),
+});
+const version = z.strictObject({
+  versionId: id, operationId: id, preview: fileRef, design: fileRef, template,
+  layout: z.strictObject({
+    mainStroke: z.number().nonnegative(), secondaryStroke: z.number().nonnegative(),
+    gap: z.number().nonnegative(), radius: z.number().nonnegative(),
+  }),
+});
+const manifest = z.strictObject({
+  schemaVersion: z.literal(1), projectId: id, currentVersionId: id,
+  board: z.strictObject({
+    boardId: id, name, selectedVersionId: id,
+    nodes: z.array(z.strictObject({
+      nodeId: id, versionId: id, locked: z.boolean(), x: z.number(), y: z.number(),
+    })),
+  }),
+  assets: z.array(asset), versions: z.array(version).min(1),
+  history: z.array(z.strictObject({
+    runId: id, status: z.enum(['adopted', 'retained', 'failed', 'canceled']), versionId: id.optional(),
+  })),
+});
+export type Manifest = z.infer<typeof manifest>;
+export type FileRef = z.infer<typeof fileRef>;
+export const digest = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
+
+const sensitiveKey = /token|password|secret|credential|authorization|apikey|accesskey|cookie|session|clipath|executable|account|private|caselibrary|globalpref|preferencesbackup|request|payload|prompt|headers|command|argv|endpoint|^body$|^env$|^prototype$|^proto$|^constructor$/i;
+const secret = /(?:bearer|basic)\s+\S+|(?:token|password|secret|api[ _-]?key|cookie|authorization|request[ _-]?body|private[ _-]?(?:case[ _-]?)?library|global[ _-]?preferences|cli[ _-]?path|credentials?|prompt|payload|headers|session[ _-]?id)["']?\s*[:=]|(?:sk-|gh[pousr]_|github_pat_|AKIA|AIza)[\w-]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+|-----BEGIN .*PRIVATE KEY/i;
+
+function scanString(value: string) {
+  const normalized = value.normalize('NFKC');
+  check(!secret.test(normalized) && !/\\|(?:^|[\s="'(：:])\/|[a-z]:\/|\/(?:Users|home|tmp|opt|usr|var|Applications|Volumes)\/|(?:file|https?|data):|%2f|%5c|[\x00-\x08\x0b\x0c\x0e-\x1f]/i.test(normalized),
+    'private_data');
+}
+
+function scan(value: unknown, depth = 0) {
+  check(depth < 64, 'invalid_document');
+  if (typeof value === 'string') scanString(value);
+  if (!value || typeof value !== 'object') return;
+  check(Array.isArray(value) || Object.getPrototypeOf(value) === Object.prototype, 'invalid_document');
+  for (const [key, child] of Object.entries(value)) {
+    scanString(key);
+    check(!sensitiveKey.test(key.normalize('NFKC').replace(/[^a-z0-9]/gi, '')), 'private_data');
+    scan(child, depth + 1);
+  }
+}
+
+// JSON.parse keeps the last duplicate key, which would hide earlier private values.
+function parseDocument(bytes: Buffer) {
+  check(bytes.length <= 16 << 20, 'file_too_large');
+  try {
+    const raw = new TextDecoder('utf8', { fatal: true }).decode(bytes);
+    const value: unknown = JSON.parse(raw);
+    const objects: Set<string>[] = [];
+    for (const [token] of raw.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/g)) {
+      if (token === '{') objects.push(new Set());
+      else if (token === '}') objects.pop();
+      else if (token.endsWith(':')) {
+        const key = JSON.parse(token.slice(0, -1));
+        const keys = objects.at(-1);
+        check(keys && !keys.has(key), 'duplicate_key');
+        keys.add(key);
+      }
+    }
+    scan(value);
+    return value;
+  } catch (error) {
+    if (error instanceof PortableError) throw error;
+    throw new PortableError('invalid_document');
+  }
+}
+
+const unique = (ids: string[]) => check(new Set(ids).size === ids.length, 'duplicate_id');
+export const filesOf = (m: Manifest) => [...m.assets, ...m.versions.flatMap(v => [v.preview, v.design])];
+
+function validate(value: unknown) {
+  const parsed = manifest.safeParse(value);
+  check(parsed.success, 'invalid_manifest');
+  const m = parsed.data;
+  const versions = new Set(m.versions.map(v => v.versionId));
+  unique(m.assets.map(a => a.assetId));
+  unique(m.versions.map(v => v.versionId));
+  unique(m.versions.map(v => v.operationId));
+  unique(m.history.map(h => h.runId));
+  unique(m.board.nodes.map(n => n.nodeId));
+  check(versions.has(m.currentVersionId) && versions.has(m.board.selectedVersionId) &&
+    m.board.nodes.every(n => versions.has(n.versionId)) &&
+    m.history.every(h => !h.versionId || versions.has(h.versionId)), 'unknown_version');
+  distinctPaths(filesOf(m).map(f => f.path));
+  for (const a of m.assets) {
+    check(a.path === fileName('asset', a.assetId) && !a.originalName.includes('/'), 'asset_name_mismatch');
+  }
+  for (const v of m.versions) {
+    unique(v.template.slots);
+    check(v.preview.path === fileName('preview', v.versionId) &&
+      v.design.path === fileName('design', v.versionId), 'version_name_mismatch');
+  }
+  return m;
+}
+
+export function serializeManifest(value: unknown) {
+  scan(value);
+  const clean = validate(value);
+  scan(clean);
+  const bytes = Buffer.from(JSON.stringify(clean));
+  check(bytes.length <= 16 << 20, 'file_too_large');
+  return bytes;
+}
+
+const future = z.object({
+  schemaVersion: z.int().gt(1), projectId: id, currentVersionId: id,
+  versions: z.array(z.object({ versionId: id, preview: fileRef })),
+});
+
+export function loadManifest(bytes: Buffer) {
+  const value = parseDocument(bytes);
+  const next = future.safeParse(value);
+  if (next.success) {
+    const { currentVersionId, versions, schemaVersion, projectId } = next.data;
+    unique(versions.map(v => v.versionId));
+    const preview = versions.find(v => v.versionId === currentVersionId)?.preview;
+    check(preview && portablePath(preview.path) === fileName('preview', currentVersionId), 'invalid_preview');
+    return { offline: true, readOnly: true, schemaVersion, projectId, currentVersionId, preview } as const;
+  }
+  check(value && typeof value === 'object' && !Array.isArray(value), 'invalid_manifest');
+  const { pendingTasks, externalInstructions, unsettledRuns, ...rest } = value as Record<string, unknown>;
+  const stripped = [pendingTasks, externalInstructions, unsettledRuns].some(v => v !== undefined);
+  return { offline: true, readOnly: false, manifest: validate(rest), stripped } as const;
+}
+
+// Raster assets stay byte-identical. Reject private metadata, extra payloads
+// after the image and unsupported containers instead of silently rewriting them.
+function checkEnvelope(bytes: Buffer, format: string) {
+  if (format === 'png') {
+    let offset = 8;
+    const allowed = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'sRGB', 'gAMA', 'pHYs', 'cHRM', 'bKGD', 'sBIT']);
+    while (offset + 12 <= bytes.length) {
+      const type = bytes.toString('latin1', offset + 4, offset + 8);
+      check(allowed.has(type), 'private_metadata');
+      offset += 12 + bytes.readUInt32BE(offset);
+      if (type === 'IEND') {
+        check(offset === bytes.length, 'unexpected_payload');
+        return;
+      }
+    }
+    throw new PortableError('invalid_image');
+  }
+  if (format === 'webp') {
+    check(bytes.readUInt32LE(4) + 8 === bytes.length, 'unexpected_payload');
+    let offset = 12;
+    while (offset + 8 <= bytes.length) {
+      const chunk = bytes.toString('latin1', offset, offset + 4);
+      check(['VP8 ', 'VP8L', 'VP8X', 'ALPH'].includes(chunk), 'private_metadata');
+      const size = bytes.readUInt32LE(offset + 4);
+      offset += 8 + size + (size % 2);
+    }
+    check(offset === bytes.length, 'unexpected_payload');
+    return;
+  }
+  check(format === 'jpeg' && bytes.indexOf(Buffer.from([0xff, 0xd9])) === bytes.length - 2, 'unexpected_payload');
+  // EXIF/XMP, comments, APP2–APP13 and private APP15 blocks are not portable.
+  check(!/\xff[\xe1-\xed\xef\xfe]/.test(bytes.toString('latin1')), 'private_metadata');
+}
+
+async function verifyRaster(bytes: Buffer, preview: boolean) {
+  try {
+    const magic = bytes.subarray(0, 12).toString('hex');
+    check(/^(ffd8ff|89504e470d0a1a0a|52494646.{8}57454250)/.test(magic), 'invalid_image');
+    const image = sharp(bytes, { limitInputPixels: 48_000_000, failOn: 'warning' });
+    const meta = await image.metadata();
+    check((preview ? meta.format === 'png' : ['png', 'jpeg', 'webp'].includes(meta.format ?? '')) &&
+      (meta.pages ?? 1) === 1, 'invalid_image');
+    checkEnvelope(bytes, meta.format!);
+    check(!meta.exif && !meta.xmp && !meta.iptc && !meta.comments?.length, 'private_metadata');
+    check(!/\/Users\/|[a-z]:\\\w+\\|Bearer [a-z0-9_-]{5,}|(?:api_key|access_token|password|authorization)\s*[:=]/i.test(bytes.toString('latin1')), 'private_data');
+    await image.resize(1, 1).raw().toBuffer();
+  } catch (error) {
+    if (error instanceof PortableError) throw error;
+    throw new PortableError('invalid_image');
+  }
+}
+
+export async function verifyFile(m: Manifest, ref: FileRef, bytes: Buffer) {
+  check(bytes.length <= 128 << 20, 'file_too_large');
+  check(digest(bytes) === ref.sha256, 'fingerprint_mismatch');
+  if (!ref.path.endsWith('.json')) return verifyRaster(bytes, ref.path.endsWith('.png'));
+  const parsed = designSchema.safeParse(parseDocument(bytes));
+  check(parsed.success, 'invalid_design');
+  const d = parsed.data;
+  const v = m.versions.find(v => v.design.path === ref.path);
+  check(v && v.template.templateId === d.templateRef.templateId &&
+    v.template.templateVersion === d.templateRef.templateVersion &&
+    d.templateRef.bindings.every(b => v.template.slots.includes(b.slotId)), 'template_mismatch');
+  unique(d.provenance.assets.map(a => a.assetId));
+  check(d.provenance.assets.every(a => m.assets.some(b => b.assetId === a.assetId && b.sha256 === a.sha256)) &&
+    d.layers.every(l => !('assetId' in l) || d.provenance.assets.some(a => a.assetId === l.assetId)), 'asset_mismatch');
+}
+
+// The portable directory is deliberately flat. Any extra entry, including a
+// subdirectory, quarantines the whole extra subtree without following links.
+export async function openPortableProject(root: string) {
+  const base = await projectRoot(root);
+  const bytes = await readProjectFile(base, 'manifest.json');
+  const opened = loadManifest(bytes);
+  const entries = await readdir(base);
+  distinctPaths(entries);
+  const issues = new Set<string>();
+  if (opened.readOnly) {
+    const preview = await readProjectFile(base, opened.preview.path);
+    check(digest(preview) === opened.preview.sha256, 'fingerprint_mismatch');
+    await verifyRaster(preview, true);
+    return { ...opened, previewBytes: preview, issues: ['newer_schema'] };
+  }
+  const m = opened.manifest;
+  const allowed = new Set(['manifest.json', ...filesOf(m).map(f => f.path)]);
+  if (entries.some(name => !allowed.has(name))) issues.add('unexpected_entry');
+  if (opened.stripped) issues.add('stripped_tasks');
+  const missingAssets: string[] = [];
+  for (const ref of filesOf(m)) {
+    if ('assetId' in ref && typeof ref.assetId === 'string' && !entries.includes(ref.path)) {
+      missingAssets.push(ref.assetId);
+      issues.add('relocate_asset');
+      continue;
+    }
+    await verifyFile(m, ref, await readProjectFile(base, ref.path));
+  }
+  return { ...opened, issues: [...issues], missingAssets, manifestHash: digest(bytes) };
+}
+
+export async function exportPortableProject(root: string) {
+  const project = await openPortableProject(root);
+  check(!project.readOnly, 'read_only_schema');
+  check(!project.issues.length, project.issues[0]);
+  return serializeManifest(project.manifest);
+}
