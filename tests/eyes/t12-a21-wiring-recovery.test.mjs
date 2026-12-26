@@ -194,6 +194,8 @@ test('HTTP | same guard for UI agent and CLI, only a bound receipt can enter the
     await denied(f.raw(generation, { ...adopt, actor: 'human' }, token), 'invalid_input')
     await denied(f.raw(generation, { operation: 'tools' }, token), 'forbidden')
     await denied(f.raw('/api/local/snapshot', undefined, token), 'forbidden')
+    await denied(f.raw('/api/eyes/works', { sheet: 'first', action: { op: 'init' } }, token), 'forbidden')
+    await denied(f.raw('/api/eyes/works?projectId=proj_eyes&boardId=board_eyes&sheet=first', undefined, token), 'forbidden')
     await denied(f.raw(canvas, { version, action: note }, token), 'wrong_scope')
     await denied(f.raw(candidateCommand, submit, token, 'https://outside.invalid'), 'forbidden')
     await denied(f.raw(candidateCommand, { ...submit, slot: randomUUID() }, token), 'forbidden')
@@ -1097,7 +1099,7 @@ test('P2 | startup with a paired newer head preserves both names, missing direct
 
 test('P2 | desk displays the local 507 message for navigation, preferences and export without trusting server text', async t => {
   const stub = t.mock.method(globalThis, 'fetch', async () => Response.json({ code: 'ENOSPC', error: apiKey }, { status: 507 }))
-  for (const [route, fallback] of [['library', '切换失败'], ['library', '组合未保存'], ['export', '无法导出']]) {
+  for (const [route, fallback] of [['library', '切换失败'], ['library', '组合未保存'], ['export', '无法导出'], ['works', '作品保存失败']]) {
     await assert.rejects(post(route, {}), error =>
       operationError(error, fallback) === '空间不足，写入失败。请释放空间后重试。')
     assert.equal(operationError(new Error(apiKey), fallback), fallback)
@@ -1307,7 +1309,7 @@ test('P2 | only 503 publication_pending displays fixed reopen and read-only reco
   const message = '版本发布待核实，已暂停写入。请重开画板核对，若仍为只读，请检查上一版与当前稿。'
   for (const [status, code] of [[503, 'publication_pending'], [503, 'other'], [403, 'publication_pending']]) {
     const stub = t.mock.method(globalThis, 'fetch', async () => Response.json({ code, error: apiKey }, { status }))
-    for (const route of ['canvas', 'generation', 'library']) {
+    for (const route of ['canvas', 'generation', 'library', 'works']) {
       await assert.rejects(post(route, {}), error => {
         assert.ok(!error.message.includes(apiKey))
         if (status === 503 && code === 'publication_pending') {
@@ -1343,4 +1345,43 @@ test('P2 | a legacy board without an adopted digest only exposes its official ca
   const exported = await f.call('/api/eyes/export', { target: 'canvas', version })
   await sharp(join(f.workspace, 'exports', exported.name)).raw().toBuffer()
   assert.deepEqual(await readFile(join(f.boardRoot, saved.assets.at(-1).storageKey)), output)
+})
+
+test('Works | scope, paths, stale previews and redirected folders fail closed offline', async t => {
+  const f = await fixture(t)
+  await f.restart(true)
+  const path = '/api/eyes/works'
+  const query = '?projectId=proj_eyes&boardId=board_eyes&sheet=first'
+  const init = { sheet: 'first', action: { op: 'init' } }
+  await denied(f.raw(path, init, 'invalid'), 'unauthorized', 401)
+  await denied(f.raw(path, init, f.token, 'https://outside.invalid'), 'forbidden')
+  for (const url of [path, path + query + '&sheet=first', path + query + '&path=outside',
+    path + query.replace('board_eyes', 'other'), path + query.replace('first', randomUUID()),
+    path + '/%2e%2e%2foutside/preview.png' + query]) await denied(f.raw(url), 'forbidden')
+  for (const body of [{ ...init, projectId: 'other' }, { ...init, boardId: 'other' },
+    { ...init, sheet: randomUUID() }, { ...init, path: '../outside' },
+    { ...init, action: { op: 'poster', root: f.root } }]) assert.equal((await f.raw(path, body)).status, 403)
+  assert.equal((await f.call(path + query)).method, 'converge-diverge-v1')
+  const base = join(f.workspace, 'works')
+  await assert.rejects(fs.lstat(base), { code: 'ENOENT' })
+  const outside = join(f.root, 'outside')
+  await mkdir(outside)
+  await fs.symlink(outside, base, 'junction')
+  await denied(f.raw(path, init), 'forbidden')
+  await fs.unlink(base)
+  await f.call(path, init)
+  const action = { op: 'diagram', slots: 4, feedback: true, ratio: '2:1', text: '需求分析', head: null }
+  const { infographic } = await f.call(path, { sheet: 'first', action })
+  const preview = path + '/' + infographic.id + '/preview.png' + query
+  assert.equal((await f.raw(preview + '&version=1')).status, 200)
+  await denied(f.raw(preview + '&version=2'), 'stale_version')
+  await denied(f.raw(preview.replace(infographic.id, '0'.repeat(24))), 'forbidden')
+  await denied(f.raw(path, { sheet: 'first', action }), 'stale_version')
+  const root = join(base, infographic.id)
+  await fs.rename(root, join(f.root, 'safe'))
+  await fs.symlink(outside, root, 'junction')
+  await denied(f.raw(preview), 'forbidden')
+  await denied(f.raw(path, { sheet: 'first', action }), 'forbidden')
+  assert.deepEqual(await readdir(outside), [])
+  assert.deepEqual(f.calls, [])
 })

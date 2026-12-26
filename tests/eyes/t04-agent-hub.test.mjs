@@ -643,3 +643,26 @@ test('A05 ordinary create preflight revokes persisted verification without consu
     await rm(w.file + '.turns')
   }
 })
+
+test('Codex login link collision fails preflight without starting the provider or copying credentials', async t => {
+  const w = await workspace(t)
+  const previous = process.env.HOME
+  process.env.HOME = w.root
+  t.after(() => { process.env.HOME = previous })
+  await mkdir(join(w.root, '.codex'))
+  const source = join(w.root, '.codex', 'auth.json')
+  const original = JSON.stringify({ auth_mode: 'chatgpt', tokens: { account_id: 'fixture', access_token: 'fixture' } })
+  await writeFile(source, original)
+  await w.install()
+  const tool = await discoverCodex(w.store, { ...w.options, machine: () => 'fixture-machine' })
+  const { execution } = codexAdapters({ tool, owner: w.owner, plan: 'fixture' })
+  const turn = w.store.beginTurn()
+  const occupied = join(turn.home, 'auth.json')
+  await writeFile(occupied, 'occupied', { flag: 'wx' })
+  w.launches.length = 0
+  await assert.rejects(execution.generate({ turn, signal: new AbortController().signal,
+    request: request(), submitted: () => assert.fail('unexpected submission') }), /codex_auth_binding_failed/)
+  assert.deepEqual(w.launches, [])
+  assert.equal(await readFile(occupied, 'utf8'), 'occupied')
+  assert.equal(await readFile(source, 'utf8'), original)
+})

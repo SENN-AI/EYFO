@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { crc32 } from 'node:zlib';
 import sharp from 'sharp';
+import { manifest } from './t25-package-helpers.mjs';
 import { AgentHub } from '../../server/eyes/agents/hub.ts';
 import { AgentStore } from '../../server/eyes/agents/store.ts';
 import { bundledFace, loadPosterFont } from '../../server/eyes/design/font.ts';
@@ -233,4 +234,90 @@ test('A23 · 同树隔离联验，caBX 双稿海报与 4/6 槽反馈信息图', 
     assert.ok(!('svg' in overflow));
     t.diagnostic(JSON.stringify({ count, on: digest(on), off: digest(off) }));
   }
+});
+
+test('A23 · packaged app, three isolated launches, same portable works and zero submissions', async t => {
+  const bundle = resolve('out/EYES-darwin-arm64/EYES.app');
+  const exe = join(bundle, 'Contents/MacOS/EYES');
+  const resources = join(bundle, 'Contents/Resources');
+  const before = manifest(bundle, true);
+  assert.equal(digest(await readFile(join(resources, 'fonts/NotoSansSC-EYES.ttf'))), bundledFace.sha256);
+  const root = await mkdtemp(join(tmpdir(), 'eyes-a23-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const cwd = join(root, 'run');
+  await mkdir(cwd);
+  const workspace = join(cwd, 'workspace');
+  const works = join(workspace, 'works');
+  const exports = join(workspace, 'exports');
+  async function launch(phase) {
+    const child = spawn(exe, ['--user-data-dir=' + cwd, '--eyes-a23=' + phase], {
+      cwd, env: { PATH: '/usr/bin:/bin', TMPDIR: cwd, HOME: cwd }, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const timeout = setTimeout(() => child.kill('SIGKILL'), 45000);
+    let output = '';
+    child.stdout.on('data', chunk => { output += chunk; });
+    try {
+      assert.deepEqual(await once(child, 'close'), [0, null]);
+      const match = output.match(/^EYES_RESULT (.+)$/m);
+      assert.ok(match, phase);
+      const { samples, servicePid } = JSON.parse(match[1]);
+      assert.deepEqual(samples, [23], phase + ' checkpoint ' + samples[0]);
+      assert.throws(() => process.kill(servicePid, 0), { code: 'ESRCH' });
+      assert.ok(!(await readdir(cwd, { recursive: true })).some(name =>
+        /receipts\.v1\.jsonl|turn-[a-f0-9]|\.claim$/.test(name)));
+    } finally { clearTimeout(timeout); }
+  }
+  async function open(name) {
+    const dir = join(works, name);
+    const result = await openPortableProject(dir);
+    assert.equal(result.readOnly, false);
+    assert.deepEqual(result.issues, []);
+    const { manifest: project } = result;
+    const read = ref => readFile(join(dir, ref.path));
+    return { project, read, originals: await Promise.all(project.assets.map(read)) };
+  }
+  await launch('pair');
+  const names = await readdir(works);
+  assert.equal(names.length, 1);
+  const pair = await open(names[0]);
+  assert.equal(pair.originals.length, 3);
+  assert.equal(pair.project.versions.length, 2);
+  assert.ok(pair.project.history.every(h => h.status === 'retained'));
+  const candidates = await Promise.all(pair.project.versions.map(v => pair.read(v.preview)));
+  assert.ok(!candidates[0].equals(candidates[1]));
+  await launch('edit');
+  const other = (await readdir(works)).filter(name => name !== names[0]);
+  assert.equal(other.length, 1);
+  const info = await open(other[0]);
+  const poster = await open(names[0]);
+  assert.deepEqual(poster.originals, pair.originals);
+  assert.deepEqual(poster.project.versions.slice(0, 2), pair.project.versions);
+  assert.deepEqual(await poster.read(poster.project.versions[2].preview), candidates[1]);
+  const last = poster.project.versions.at(-1);
+  const title = JSON.parse(await poster.read(last.design)).layers.find(l => l.id === 'title');
+  assert.equal(title.text, '静享每一刻');
+  assert.deepEqual(title.font, bundledFace);
+  assert.ok(title.measuredBounds.width > 0);
+  assert.ok(info.project.versions.every(v => v.template.templateId === last.template.templateId &&
+    v.template.templateVersion === last.template.templateVersion));
+  assert.notEqual(info.project.projectId, poster.project.projectId);
+  const svgFiles = (await readdir(exports)).filter(name => name.endsWith('.svg'));
+  assert.equal(svgFiles.length, 2);
+  const svgs = await Promise.all(svgFiles.map(name => readFile(join(exports, name), 'utf8')));
+  assert.deepEqual(svgs.map(svg => sanitizeSvg(svg).match(/<path /g).length).sort(), [5, 7]);
+  await launch('restore');
+  const reopened = await open(names[0]);
+  assert.deepEqual(reopened.originals, pair.originals);
+  assert.deepEqual(reopened.project, poster.project);
+  assert.deepEqual(await reopened.read(reopened.project.versions[0].preview), candidates[0]);
+  assert.deepEqual((await open(other[0])).project, info.project);
+  const files = (await readdir(exports)).filter(name => name.endsWith('.png'));
+  assert.equal(files.length, 2);
+  const png = await poster.read(last.preview);
+  assert.ok(!png.equals(candidates[1]));
+  assert.equal((await sharp(png).metadata()).width, 1280);
+  for (const name of files) assert.deepEqual(await readFile(join(exports, name)), png);
+  assert.deepEqual(manifest(bundle, true), before);
+  t.diagnostic(JSON.stringify({ entries: before.length, asar: digest(await readFile(join(resources, 'app.asar'))),
+    originals: pair.originals.map(digest), png: digest(png), svg: svgs.map(digest) }));
 });

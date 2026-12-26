@@ -21,6 +21,8 @@ export function cropBox(start: { x: number; y: number }, end: { x: number; y: nu
   if (width && height) return { left: Math.min(start.x, end.x), top: Math.min(start.y, end.y), width, height };
 }
 
+export class WorkError extends Error {}
+
 export class StorageFull extends Error {
   constructor() { super('空间不足，写入失败。请释放空间后重试。'); }
 }
@@ -41,6 +43,12 @@ export async function post(route: string, payload: object) {
     const code = (await response.json().catch(() => null))?.code;
     if (response.status === 507 && code === 'ENOSPC') throw new StorageFull();
     if (response.status === 503 && code === 'publication_pending') throw new PublicationPending();
+  }
+  if (!response.ok && route === 'works' && response.status === 403) {
+    const code = (await response.json().catch(() => null))?.code;
+    if (code === 'geometry_overflow') throw new WorkError('文字超出画框，请缩短文案后再导出。');
+    if (code === 'stale_version') throw new WorkError('版本已变化，请重开面板核对。');
+    if (code === 'invalid_artifact') throw new WorkError('请检查文字和字体。');
   }
   if (!response.ok) throw new Error(route === 'generation'
     ? '当前操作不可用，请核对选区、登录、能力验证和画板版本' : '操作失败，请检查素材、画布版本与锁定状态');

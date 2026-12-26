@@ -47,9 +47,9 @@ export function emptyPosterManifest(ids: { projectId: string; boardId: string })
 // T28 appends exactly one version per save. Assemble the immutable candidate
 // history off-project, then publish the entire selection in ONE transaction.
 export async function saveSelection(root: string, ids: { projectId: string; boardId: string },
-  assets: Map<string, { bytes: Buffer; name: string }>, candidates: Map<Slot, Artwork>, chosen: Slot) {
-  check(candidates.has(chosen), 'unknown_candidate');
-  const stage = await mkdtemp(join(tmpdir(), 'eyes-poster-'));
+  assets: Map<string, { bytes: Buffer; name: string }>, candidates: Map<Slot, Artwork>, chosen: Slot | undefined, stageParent = tmpdir()) {
+  check(chosen ? candidates.has(chosen) : candidates.size === 2, 'unknown_candidate');
+  const stage = await mkdtemp(join(stageParent, 'eyes-poster-'));
   try {
     const manifest = emptyPosterManifest(ids);
     const files = new Map<string, Buffer>();
@@ -59,7 +59,8 @@ export async function saveSelection(root: string, ids: { projectId: string; boar
       manifest.assets.push({ path, assetId, originalName: name, sha256: digest(bytes) });
     }
     let expectedHead: string | null = null;
-    for (const slot of [...candidates.keys()].filter(s => s !== chosen).concat(chosen)) {
+    const slots = [...candidates.keys()];
+    for (const slot of chosen ? slots.filter(s => s !== chosen).concat(chosen) : slots) {
       append(manifest, files, candidates.get(slot)!, slot, slot !== chosen);
       const saved = await savePortableProject(stage, { manifest, expectedHead, files });
       if (!saved.ok) throw new Error(saved.code);
@@ -99,9 +100,20 @@ export async function openPoster(root: string, options: RenderOptions = {}) {
     return load(node.versionId);
   }
   const current = await load(manifest.currentVersionId);
-  const selected = manifest.board.nodes.find(n => n.versionId === manifest.history.find(h => h.status === 'adopted')?.versionId)?.nodeId;
-  check(selected === 'A' || selected === 'B', 'unknown_candidate');
-  const original = await compare(selected);
+  const adopted = manifest.history.find(h => h.status === 'adopted');
+  // Desktop batches can be retained before human selection. Selection appends
+  // an exact copy of the chosen locked node and never rewrites its version.
+  const firstId = adopted ? adopted.versionId : manifest.currentVersionId;
+  const first = manifest.versions.find(v => v.versionId === firstId);
+  check(first && manifest.board.nodes.every(n => n.locked), 'unknown_candidate');
+  const matches = manifest.board.nodes.filter(node => {
+    const candidate = manifest.versions.find(v => v.versionId === node.versionId);
+    return candidate?.design.sha256 === first.design.sha256 && candidate.preview.sha256 === first.preview.sha256;
+  });
+  const slot = matches[0]?.nodeId;
+  check(matches.length === 1 && (slot === 'A' || slot === 'B'), 'unknown_candidate');
+  const selected = adopted ? slot : undefined;
+  const original = await compare(slot);
   const locked = (d: Design) => d.layers.filter(l => l.locked);
   check(JSON.stringify(locked(current.design)) === JSON.stringify(locked(original.design)) &&
     JSON.stringify(current.design.provenance) === JSON.stringify(original.design.provenance), 'locked_asset');
@@ -120,8 +132,18 @@ export async function openPoster(root: string, options: RenderOptions = {}) {
   return {
     head, selected, compare,
     source: structuredClone(current.design), preview: Buffer.from(current.png),
-    async exportPng() { return (await render(current.design)).png; },
+    async select(choice: Slot) {
+      check(!selected, 'already_selected');
+      const next = structuredClone(manifest);
+      const files = new Map<string, Buffer>();
+      append(next, files, await compare(choice));
+      const saved = await savePortableProject(root, { manifest: next, expectedHead: head, files });
+      if (!saved.ok) throw new Error(saved.code);
+      return saved.head;
+    },
+    async exportPng() { check(selected, 'unknown_candidate'); return (await render(current.design)).png; },
     async editText(input: z.input<typeof change>) {
+      check(selected, 'unknown_candidate');
       const { layerId, text } = change.parse(input);
       const design = structuredClone(current.design);
       const layer = design.layers.find(l => l.id === layerId);

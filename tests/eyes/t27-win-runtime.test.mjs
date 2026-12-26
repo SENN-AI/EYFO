@@ -277,6 +277,20 @@ test('development and packaged fonts are readable by sharp, pinned and outside a
   assert.throws(packaged.bundledFontDir, /Unsafe font resource/)
 })
 
+test('sharp keeps the verified face after both font sources are replaced', async t => {
+  const { root } = await fixture(t)
+  const fonts = join(root, 'fonts')
+  await cp(bundledFontDir(), fonts, { recursive: true })
+  const render = await loadPosterFont(fonts)
+  await rename(fonts, join(root, 'old'))
+  await mkdir(fonts)
+  for (const name of ['NotoSansSC-EYES.ttf', 'coverage.txt']) await writeFile(join(fonts, name), 'changed')
+  const layer = { text: '中文', size: 24, color: '#ffffff', bounds: { x: 0, y: 0, width: 120, height: 60 } }
+  const actual = await render(layer)
+  assert.deepEqual(actual, await (await loadPosterFont(bundledFontDir()))(layer))
+  await assert.rejects(loadPosterFont(fonts), /missing_font_export_blocked/)
+})
+
 test('Forge and development lookup reject redirected source directories, hard links and changed bytes', async t => {
   const { root } = await fixture(t)
   const assets = join(root, 'assets')
@@ -387,4 +401,49 @@ test('postPackage and packaged lookup independently reject replaced resources af
   await symlink(redirected, fonts, 'junction')
   await assert.rejects(verify, /Unsafe font directory/)
   assert.throws(app.bundledFontDir, /Unsafe font directory/)
+})
+
+
+test('Forge refuses an occupied font file after mkdir without changing its bytes', async t => {
+  const { root } = await fixture(t)
+  const resources = join(root, 'resources')
+  await mkdir(resources)
+  const occupied = join(resources, 'fonts', 'NotoSansSC-EYES.ttf')
+  const fs = require('node:fs')
+  const module = {}
+  // Insert a real competing file between the two synchronous filesystem operations.
+  const racingFs = { ...fs, mkdirSync(path) {
+    fs.mkdirSync(path)
+    fs.writeFileSync(occupied, 'occupied', { flag: 'wx' })
+  } }
+  runInNewContext(await readFile(resolve('forge.config.cjs'), 'utf8'), {
+    module, __dirname: resolve('.'), require: name => name === 'node:fs' ? racingFs : require(name),
+  })
+  await assert.rejects(module.exports.hooks.packageAfterExtract({}, root, '45.8.2', 'win32'),
+    { code: 'EEXIST', path: occupied, syscall: 'open' })
+  assert.equal(await readFile(occupied, 'utf8'), 'occupied')
+})
+
+test('the pinned sharp copy lives only for the rendering process', async t => {
+  const { root } = await fixture(t)
+  const temp = join(root, 'private')
+  await mkdir(temp)
+  const script = `
+    import { loadPosterFont } from './server/eyes/design/font.ts'
+    import { readdirSync, readFileSync, statSync } from 'node:fs'
+    import { join } from 'node:path'
+    import { tmpdir } from 'node:os'
+    import { createHash } from 'node:crypto'
+    await loadPosterFont()
+    const dirs = readdirSync(tmpdir()).filter(name => name.startsWith('eyes-font-'))
+    const file = join(tmpdir(), dirs[0], 'NotoSansSC-EYES.ttf')
+    console.log(JSON.stringify({ count: dirs.length, mode: statSync(file).mode & 0o777,
+      hash: createHash('sha256').update(readFileSync(file)).digest('hex') }))
+  `
+  const result = JSON.parse(execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script],
+    { encoding: 'utf8', env: { ...process.env, TMPDIR: temp, TEMP: temp, TMP: temp } }))
+  assert.equal(result.count, 1)
+  assert.equal(result.hash, '8516a75a9d33624b3307b8a3f633ce4e3fc8a578e90a59040759cbe703e8cda1')
+  if (process.platform !== 'win32') assert.equal(result.mode, 0o600)
+  assert.ok(!(await readdir(temp)).some(name => name.startsWith('eyes-font-')))
 })

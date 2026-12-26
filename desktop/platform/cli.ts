@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, lstatSync, readFileSync, readlinkSync, realpathSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, parse, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Launch, ProcessOwner } from './process';
@@ -153,7 +153,8 @@ export function codexLogin() {
   const file = join(homedir(), '.codex', 'auth.json');
   try {
     const stat = statSync(file);
-    if (!stat.isFile() || stat.size > 1024 * 1024 || lstatSync(file).isSymbolicLink()) return;
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024 ||
+      lstatSync(file).isSymbolicLink() || relative(file, realpathSync.native(file))) return;
     const auth = JSON.parse(readFileSync(file, 'utf8'));
     if (auth.auth_mode !== 'chatgpt' || !auth.tokens?.account_id || !auth.tokens.access_token) return;
     const account = createHash('sha256').update(JSON.stringify([
@@ -161,4 +162,27 @@ export function codexLogin() {
     ])).digest('hex');
     return { account, file };
   } catch { return; }
+}
+
+// Link the current login into an isolated turn only. A Windows account
+// without file symlink privileges must fail closed before starting the CLI.
+export function bindCodexLogin(home: string, expectedAccount: string) {
+  const link = join(home, 'auth.json');
+  try {
+    const login = codexLogin();
+    if (!login || login.account !== expectedAccount || !lstatSync(home).isDirectory() ||
+      relative(home, realpathSync.native(home))) return;
+    symlinkSync(login.file, link, 'file');
+    const owner = lstatSync(link, { bigint: true });
+    const release = () => {
+      const current = lstatSync(link, { bigint: true, throwIfNoEntry: false });
+      if (current?.isSymbolicLink() && current.dev === owner.dev && current.ino === owner.ino) unlinkSync(link);
+    };
+    if (!owner.isSymbolicLink() || relative(login.file, realpathSync.native(link)) ||
+      codexLogin()?.account !== expectedAccount) {
+      release();
+      return;
+    }
+    return release;
+  } catch { return; } // AgentStore also removes the isolated turn on failure.
 }

@@ -1,10 +1,10 @@
 import { createInterface } from 'node:readline';
-import { mkdtemp, symlink } from 'node:fs/promises';
+import { mkdtemp } from 'node:fs/promises';
 import { join } from 'node:path';
-import { codexLogin } from '../../../desktop/platform/cli';
+import { bindCodexLogin, codexLogin } from '../../../desktop/platform/cli';
 import type { ManagedTask, ProcessOwner } from '../../../desktop/platform/process';
 import type { Discovered } from './discovery';
-import { PreflightDenied, type ExecutionAdapter, type ImageEvent, type Run, type UnderstandingAdapter } from './hub';
+import { LoginBindingDenied, PreflightDenied, type ExecutionAdapter, type ImageEvent, type Run, type UnderstandingAdapter } from './hub';
 import { digest } from './store';
 
 // Only this trusted protocol adapter interprets provider messages. Agent text
@@ -64,10 +64,12 @@ async function turn(options: CodexOptions, run: Run, raster: boolean) {
   // instructions, shell environment or private sessions. No credential copy.
   const { root, home } = run.turn;
   let startedTask = false;
+  let release: (() => void) | undefined;
   const stop = () => { void owner.cancel(requestId); };
   try {
     const cwd = await mkdtemp(join(root, 'work-'));
-    await symlink(login.file, join(home, 'auth.json'));
+    release = bindCodexLogin(home, login.account);
+    if (!release) throw new LoginBindingDenied();
     signal.throwIfAborted();
     const task = tool.entry.start(owner, requestId, {
       cwd, home: root, codexHome: home, timeoutMs: 240000,
@@ -146,7 +148,7 @@ async function turn(options: CodexOptions, run: Run, raster: boolean) {
     } satisfies ImageEvent;
   } finally {
     signal.removeEventListener('abort', stop);
-    if (startedTask) await owner.cancel(requestId);
+    try { if (startedTask) await owner.cancel(requestId); } finally { release?.(); }
   }
 }
 

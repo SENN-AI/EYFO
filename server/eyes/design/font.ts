@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import sharp from 'sharp';
 import { check } from '../portable/path-guard';
@@ -12,15 +13,31 @@ export const bundledFace = Object.freeze({
   sha256: '8516a75a9d33624b3307b8a3f633ce4e3fc8a578e90a59040759cbe703e8cda1',
 });
 
-export async function loadPosterFont(directory = fileURLToPath(new URL('../../../assets/fonts/', import.meta.url))) {
-  const fontfile = join(directory, 'NotoSansSC-EYES.ttf');
+// sharp reopens a pathname later. Share only the pinned bytes, never the
+// source path. Each load still authenticates both application resources.
+let privateFont: string | undefined;
+function pinFont(bytes: Buffer) {
+  if (privateFont) return privateFont;
+  const root = mkdtempSync(join(tmpdir(), 'eyes-font-'));
+  const file = join(root, 'NotoSansSC-EYES.ttf');
+  const dispose = () => rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  try {
+    writeFileSync(file, bytes, { mode: 0o600, flag: 'wx' });
+  } catch (error) { dispose(); throw error; }
+  process.once('exit', dispose);
+  privateFont = file;
+  return file;
+}
+
+export async function loadPosterFont(directory = join(import.meta.dirname, '../../../assets/fonts')) {
   const [font, coverage] = await Promise.all([
-    readFile(fontfile), readFile(join(directory, 'coverage.txt'), 'utf8'),
+    readFile(join(directory, 'NotoSansSC-EYES.ttf')), readFile(join(directory, 'coverage.txt')),
   ]).catch(() => { throw new Error('missing_font_export_blocked'); });
   check(digest(font) === bundledFace.sha256 &&
-    digest(coverage.replaceAll('\r\n', '\n')) === 'fec840d247c17b641217e9d9b3c61c0adc6f5eeb39c313dfb7fc67fa65b6267a',
+    digest(coverage) === 'fec840d247c17b641217e9d9b3c61c0adc6f5eeb39c313dfb7fc67fa65b6267a',
   'missing_font_export_blocked');
-  const supported = new Set(coverage.trimEnd());
+  const fontfile = pinFont(font);
+  const supported = new Set(coverage.toString('utf8').trimEnd());
 
   // Measure the actual overlay used by sharp. Never fit text by raster
   // resizing, substitute a system glyph or interpret user text as markup.

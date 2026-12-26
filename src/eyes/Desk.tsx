@@ -1,3 +1,4 @@
+import { WorksDrawer } from './WorksDrawer';
 import { GenerationPanel } from './GenerationPanel';
 import { createContext, useContext, memo, useMemo, useEffect, useRef, useState } from 'react';
 import { Background, ReactFlowProvider, ReactFlow, useNodesState, type Node, type NodeProps, type ReactFlowInstance } from '@xyflow/react';
@@ -294,7 +295,7 @@ function Canvas({ initial, library, idea, switchTo }: Session & { switchTo(value
       }));
     }}>
     <Tabs home={home} active={active} projects={projects} go={go} onHome={() => { setPanel(''); setHome(true); }}/>
-    {home && <Home projects={projects} active={active} board={board} go={go} add={() => choose.current?.click()}/>}
+    {home && <Home onWorks={() => { setHome(false); setPanel('模板与偏好'); }} projects={projects} active={active} board={board} go={go} add={() => choose.current?.click()}/>}
     <input hidden ref={choose} type="file" accept="image/png,image/jpeg,image/webp" multiple
       onChange={event => { add([...event.target.files!]); event.target.value = ''; }}/>
     <section className="eyes-work" style={home ? { visibility: 'hidden' } : undefined}>
@@ -342,7 +343,7 @@ function Canvas({ initial, library, idea, switchTo }: Session & { switchTo(value
       </nav>
       {panel && panel !== '导出' && <aside className="eyes-float eyes-drawer">
         <header><b>{panel}</b><button title="关闭" onClick={() => setPanel('')}><X size={15}/></button></header>
-        {panel === '快捷键' ? <Shortcuts mac={mac}/> : panel === '模板与偏好' ? <p>暂无已保存的模板与偏好</p> :
+        {panel === '快捷键' ? <Shortcuts mac={mac}/> : panel === '模板与偏好' ? <WorksDrawer scope={scope} reveal={bridge?.reveal}/> :
           <>
             {panel === '本地资产' ? <button disabled={running || !board.assets.length} onClick={() => {
               setRunning(true);

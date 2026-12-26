@@ -78,6 +78,9 @@ export function serviceEnvironment(workspace: string): NodeJS.ProcessEnv {
   // In particular, do not inherit API keys, NODE_OPTIONS or CLI settings.
   const env: NodeJS.ProcessEnv = { EYES_WORKSPACE_ROOT: workspace };
   if (process.platform === 'win32') {
+    // Win32 otherwise falls back to the system-wide Windows Temp folder
+    // in this minimal environment. Keep per-process font copies private.
+    env.TEMP = workspace;
     env.SystemRoot = process.env.SystemRoot;
     env.PATH = systemPath();
   }

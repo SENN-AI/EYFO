@@ -39,6 +39,9 @@ export interface Approval {
 // Explicit provider denial invalidates evidence even before turn submission.
 // Local setup failures and user cancellation do not prove capability loss.
 export class PreflightDenied extends Error {}
+export class LoginBindingDenied extends PreflightDenied {
+  constructor() { super('codex_auth_binding_failed'); }
+}
 
 // No provider exception message or protocol payload reaches a receipt.
 export class AcpFailure extends PreflightDenied {
@@ -277,6 +280,9 @@ export class AgentHub {
         return finish('candidate_ready', 'accepted', { candidate: { file, ...meta, event: digest(event.eventId) },
           actualModel: event.actualModel || 'unknown' });
       } catch (error) {
+        if (!submitted && error instanceof LoginBindingDenied) {
+          return finish('pre_submit_failed', 'codex_auth_binding_failed', { reason: 'codex_auth_binding_failed' });
+        }
         const diagnostic = error instanceof AcpFailure ? error.reason : undefined;
         const denied = !submitted && error instanceof PreflightDenied;
         const duplicate = !submitted && this.store.hasClaim(requestId);
