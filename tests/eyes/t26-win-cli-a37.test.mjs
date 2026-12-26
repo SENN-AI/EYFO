@@ -171,15 +171,34 @@ test('A38 remote submission canceled without receipt stays pending_verification'
   assert.ok(tool.cache)
   const hub = new AgentHub(store, async approval => approval.fingerprint)
   const requestId = randomUUID()
-  hub.registerUnderstanding({ id: 'fixture', recipient: 'offline', tool, async analyze(run) {
-    run.submitted()
-    hub.cancel(requestId)
-    run.signal.throwIfAborted()
-  } })
+  assert.equal(store.hasClaim(requestId), false)
+  const events = []
+  hub.registerUnderstanding({
+    id: 'fixture', recipient: 'offline', tool,
+    async analyze(run) {
+      events.push('entered')
+      try { run.submitted() } catch (error) {
+        events.push(error.code ?? error.name)
+        throw error
+      }
+      events.push('submitted')
+      hub.cancel(requestId)
+      if (run.signal.aborted) events.push('abort')
+      run.signal.throwIfAborted()
+    },
+    async lookup(id) {
+      if (id === requestId) events.push('lookup')
+      return 'unknown'
+    },
+  })
   const result = await hub.run({
     requestId, projectId: 'p', boardId: 'b', group: 'g', slot: 's', intentVersion: 'i', executionVersion: 'e',
     rulesVersion: 'r', adapter: 'fixture', role: 'understanding', model: 'fixture', purpose: 'verify',
     prompt: 'offline', images: [], transparent: false, cost: 'unknown',
   })
+  assert.deepEqual(events, ['entered', 'submitted', 'abort', 'lookup'])
   assert.deepEqual(result, { status: 'pending_verification', reason: 'remote_unknown' })
+  const receipts = (await readFile(join(store.root, 'receipts.v1.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(receipts.map(r => r.status), ['submitted', 'pending_verification'])
+  assert.equal(receipts[1].reason, 'remote_unknown')
 })
