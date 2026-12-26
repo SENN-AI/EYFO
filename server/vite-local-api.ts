@@ -66,7 +66,7 @@ import {
 import type { ExecutionUseCase } from '../src/core/executionProviders';
 import { startVolcengineArkImageGeneration } from './volcengine-ark-image-service';
 import { startTextGeneration } from './text-generation-service';
-import { installExecutionEventStream } from './execution-events';
+import { handleLocalRead, sendJson, writeNdjson } from './eyes/local-api';
 import { startCodexAppServerImageGeneration } from './codex-app-server-image-service';
 import { listCodexAppServerModels } from './codex-app-server-client';
 import { runAgentRuntimeTurn } from './agent-runtime-port';
@@ -857,12 +857,15 @@ function installLocalApiMiddleware(middlewares: MiddlewareContainer): void {
             return;
           }
 
-          if (method === 'GET' && url.pathname === '/snapshot') {
-            const projectId = url.searchParams.get('projectId') ?? undefined;
-            const boardId = url.searchParams.get('boardId') ?? undefined;
-            sendJson(res, projectId && boardId ? await getBoardSnapshot({ projectId, boardId }) : await ensureDefaultSnapshot());
-            return;
-          }
+          if (method === 'GET' && await handleLocalRead(req, res, url, {
+            snapshot: (projectId, boardId) => projectId && boardId
+              ? getBoardSnapshot({ projectId, boardId })
+              : ensureDefaultSnapshot(),
+            workspace: listWorkspace,
+            thumbnail: readBoardThumbnail,
+            asset: readAssetFile,
+            execution: getExecution,
+          })) return;
 
           if (method === 'PUT' && url.pathname === '/snapshot') {
             const snapshot = (await readJson(req)) as BoardSnapshot;
@@ -880,23 +883,6 @@ function installLocalApiMiddleware(middlewares: MiddlewareContainer): void {
                 : undefined,
             });
             sendJson(res, { ok: true });
-            return;
-          }
-
-          if (method === 'GET' && url.pathname === '/workspace') {
-            sendJson(res, await listWorkspace());
-            return;
-          }
-
-          const boardThumbnailMatch = url.pathname.match(/^\/boards\/([^/]+)\/([^/]+)\/thumbnail\.webp$/);
-          if (method === 'GET' && boardThumbnailMatch) {
-            const [, projectId, boardId] = boardThumbnailMatch;
-            const thumbnail = await readBoardThumbnail({ projectId, boardId });
-            res.statusCode = 200;
-            res.setHeader('Content-Type', 'image/webp');
-            res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
-            res.setHeader('X-Retake-Board-Revision', thumbnail.revision);
-            res.end(thumbnail.bytes);
             return;
           }
 
@@ -1352,20 +1338,6 @@ function installLocalApiMiddleware(middlewares: MiddlewareContainer): void {
             return;
           }
 
-          const executionEventsMatch = url.pathname.match(/^\/executions\/([^/]+)\/events$/);
-          if (method === 'GET' && executionEventsMatch) {
-            const [, executionId] = executionEventsMatch;
-            const projectId = url.searchParams.get('projectId');
-            const boardId = url.searchParams.get('boardId');
-            if (!projectId || !boardId) {
-              sendJson(res, { error: 'projectId and boardId are required' }, 400);
-              return;
-            }
-            await getExecution({ projectId, boardId, executionId });
-            installExecutionEventStream(req, res, executionId);
-            return;
-          }
-
           const startExecutionMatch = url.pathname.match(/^\/executions\/([^/]+)\/start$/);
           if (method === 'POST' && startExecutionMatch) {
             const [, executionId] = startExecutionMatch;
@@ -1468,16 +1440,6 @@ function installLocalApiMiddleware(middlewares: MiddlewareContainer): void {
             return;
           }
 
-          const assetMatch = url.pathname.match(/^\/assets\/([^/]+)\/([^/]+)\/([^/]+)$/);
-          if (method === 'GET' && assetMatch) {
-            const [, projectId, assetId, fileName] = assetMatch;
-            const file = await readAssetFile({ projectId, assetId, fileName });
-            res.statusCode = 200;
-            res.setHeader('Content-Type', file.mimeType);
-            res.end(file.bytes);
-            return;
-          }
-
           next();
         } catch (error) {
           sendJson(
@@ -1533,14 +1495,4 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
 
   const raw = Buffer.concat(chunks).toString('utf8');
   return raw ? JSON.parse(raw) : {};
-}
-
-function sendJson(res: ServerResponse, value: unknown, statusCode = 200): void {
-  res.statusCode = statusCode;
-  res.setHeader('Content-Type', 'application/json');
-  res.end(JSON.stringify(value));
-}
-
-function writeNdjson(res: ServerResponse, value: unknown): void {
-  res.write(`${JSON.stringify(value)}\n`);
 }

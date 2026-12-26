@@ -1,0 +1,5 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": { "types": ["node", "electron", "vite/client"] },
+  "include": ["./**/*.ts", "../server/eyes/**/*.ts"]
+}

@@ -1,4 +1,66 @@
+import { mkdir, lstat } from 'node:fs/promises';
+import path from 'node:path';
+import type { UtilityProcess } from 'electron';
+import { projectId } from '../../server/eyes/routes';
+
 /** Supported native targets. Resolve OS-specific behavior here as it is added. */
 export type DesktopPlatform =
   | { readonly platform: 'darwin'; readonly arch: 'arm64' }
   | { readonly platform: 'win32'; readonly arch: 'x64' }
+
+export function desktopPaths(appRoot: string, userData: string) {
+  if (!path.isAbsolute(appRoot) || !path.isAbsolute(userData)) throw new Error('absolute roots required');
+  const workspace = path.join(userData, 'workspace');
+  return {
+    workspace,
+    service: path.join(appRoot, 'dist-electron', 'service.cjs'),
+    preload: path.join(appRoot, 'dist-electron', 'preload.cjs'),
+    report: path.join(userData, 'image-check.json'),
+  };
+}
+
+export async function projectPaths(workspace: string) {
+  if (!path.isAbsolute(workspace)) throw new Error('absolute workspace required');
+  const root = path.join(workspace, 'projects', projectId);
+  const assets = path.join(root, 'assets');
+  for (const dir of [workspace, path.dirname(root), root, assets]) {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    if (!(await lstat(dir)).isDirectory()) throw new Error('unsafe workspace');
+  }
+  return {
+    snapshot: path.join(root, 'snapshot.json'),
+    preview: path.join(assets, 'preview.png'),
+  };
+}
+
+export function rendererFile(pathname: string) {
+  return path.join(__dirname, '..', 'dist', pathname === '/' ? 'index.html' : pathname);
+}
+
+export function serviceEnvironment(workspace: string): NodeJS.ProcessEnv {
+  // In particular, do not inherit API keys, NODE_OPTIONS or CLI settings.
+  const env: NodeJS.ProcessEnv = { EYES_WORKSPACE_ROOT: workspace };
+  if (process.platform === 'win32') env.SystemRoot = process.env.SystemRoot;
+  return env;
+}
+
+export function parentAlive(pid: number): boolean {
+  try {
+    if (process.platform === 'darwin' && process.ppid !== pid) return false;
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Retain the Electron process handle. Never kill by executable name.
+export function stopService(child: UtilityProcess) {
+  child.postMessage({ type: 'stop' });
+  const deadline = setTimeout(() => child.kill(), 1500);
+  child.once('exit', () => clearTimeout(deadline));
+}
+
+export function hasIsolatedPath() {
+  return process.platform === 'darwin' && process.env.PATH === '/usr/bin:/bin';
+}
