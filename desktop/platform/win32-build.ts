@@ -35,7 +35,8 @@ export function windowsSystem() {
 // No Add-Type, PATH lookup, script interpolation or writable handoff to the
 // loader. The compiler and its private directory belong to this short-lived
 // process, including when the authority disconnects during a cold build.
-const build = String.raw`
+function buildScript() {
+  return String.raw`
 $ErrorActionPreference = 'Stop'
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $private = @($me, 'S-1-5-18', 'S-1-5-32-544')
@@ -112,8 +113,10 @@ try {
   $info.CreateNoWindow = $true
   $info.WorkingDirectory = $dir
   $info.RedirectStandardOutput = $true
+  $info.RedirectStandardInput = $true
   if ($closed.IsCompleted -or $parent.HasExited) { throw 'canceled' }
   $child = [Diagnostics.Process]::Start($info)
+  $child.StandardInput.Close()
   $out = $child.StandardOutput.ReadToEndAsync()
   [Console]::Error.WriteLine('compiling=' + $child.Id + ';')
   while (-not $child.WaitForExit(20)) {
@@ -126,15 +129,26 @@ try {
   $result = ReadPinned $dll
   [Console]::Out.Write($result.digest + '.' + [Convert]::ToBase64String($result.bytes))
 } catch {
-  [Console]::Error.WriteLine($_.Exception.GetBaseException().GetType().Name + '/' + $_.InvocationInfo.ScriptLineNumber)
+  if (-not $parent -or -not $parent.HasExited) {
+    [Console]::Error.WriteLine($_.Exception.GetBaseException().GetType().Name + '/' + $_.InvocationInfo.ScriptLineNumber)
+  }
   exit 1
 } finally {
-  if ($child -and -not $child.HasExited) { $child.Kill(); $child.WaitForExit(1000) | Out-Null }
-  if ($cs) { $cs.handle.Dispose() }
-  if ($result) { $result.handle.Dispose() }
-  if ($created) { [IO.Directory]::Delete($dir, $true) }
+  try {
+    if ($child -and -not $child.HasExited) { $child.Kill(); $null = $child.WaitForExit(1000) }
+  } finally {
+    if ($cs) { $cs.handle.Dispose() }
+    if ($result) { $result.handle.Dispose() }
+    if ($created) {
+      for ($i = 0; ; $i++) {
+        try { [IO.Directory]::Delete($dir, $true); break }
+        catch { if ($i -ge 8) { throw }; [Threading.Thread]::Sleep(40) }
+      }
+    }
+  }
 }
 `;
+}
 
 const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('base64');
 
@@ -144,8 +158,10 @@ export async function buildSupervisor(signal: AbortSignal, parent?: string,
   const { loader, options } = windowsSystem();
   const source = supervisorSource();
   const dir = join(parent ?? options.env.LOCALAPPDATA, 'eyes-build-' + randomUUID());
-  const child = spawn(loader, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', build], {
-    ...options, stdio: 'pipe',
+  const child = spawn(loader, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', buildScript()], {
+    // libuv otherwise kills this cleanup owner along with the service. Only
+    // the compiler guard is detached. It watches EOF and the parent handle.
+    ...options, detached: true, stdio: 'pipe',
     env: { ...options.env, EYES_SCRATCH: dir, EYES_SOURCE: source,
       EYES_SOURCE_HASH: digest(source), EYES_PARENT: String(process.pid) },
   });
