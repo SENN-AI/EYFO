@@ -6,6 +6,7 @@ export const executionId = 'image-check';
 export const assetPath = `/api/local/assets/${projectId}/${executionId}/preview.png`;
 export const thumbnailPath = `/api/local/boards/${projectId}/${boardId}/thumbnail.webp`;
 
+export const workDraftPath = '/api/eyes/work-draft';
 export const worksPath = '/api/eyes/works';
 const workFile = /^\/api\/eyes\/works\/[a-f0-9]{24}\/(?:preview\.png|export\.svg)$/;
 const sheetKey = /^(?:first|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})$/;
@@ -24,6 +25,11 @@ const reads = new Set([
 export function allowedRoute(method: string, url: URL): boolean {
   const { pathname, searchParams } = url;
   if (url.username || url.password || url.hash) return false;
+  if (pathname === workDraftPath) {
+    if (method === 'POST') return !url.search;
+    return method === 'GET' && searchParams.size === 3 && searchParams.get('projectId') === projectId &&
+      searchParams.get('boardId') === boardId && sheetKey.test(searchParams.get('sheet') ?? '');
+  }
   const work = pathname === worksPath || workFile.test(pathname);
   if (work && method === 'POST') return pathname === worksPath && !url.search;
   if (work && (method !== 'GET' || !searchParams.has('projectId') ||

@@ -2488,3 +2488,15 @@ test('XML | public URL paths do not exempt credentials, secrets, query fields or
     }
   }
 })
+
+test('Works | private draft routes reject restricted UI and CLI agent sessions', async t => {
+  const f = await fixture(t)
+  const offer = await f.prepare()
+  await f.confirm(offer)
+  const query = new URLSearchParams({ projectId, boardId, sheet: 'first' })
+  for (const channel of ['ui', 'cli']) {
+    const { token } = f.issue(offer.requestId, channel)
+    await denied(f.raw('/api/eyes/work-draft?' + query, undefined, token), 'forbidden')
+    await denied(f.raw('/api/eyes/work-draft', { sheet: 'first', previous: null, revision: randomUUID(), draft: null }, token), 'forbidden')
+  }
+})

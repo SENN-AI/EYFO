@@ -3,7 +3,7 @@ import type { Node } from '@xyflow/react';
 import { ImagePlus, X, Type } from 'lucide-react';
 import { Candidates, type Result } from './Candidates';
 import { LayerPicker } from './LayerPicker';
-import { compositionGuard } from './input';
+import { compositionGuard, textShortcut } from './input';
 import { choosePair, cropBox, operationError, post, roles, type Box, type Pair, type Role, type Options, type Proposal, type WorkAction, noWriter } from './workbench';
 import type { BoardSnapshot } from '../core/types';
 import './generation.css';
@@ -15,7 +15,7 @@ type Preview = { step: 'read' | 'generate' | 'verify-image'; approval: string; r
 type Sample = { name: string; bytes: string };
 type Props = {
   selected: Image[]; saving: boolean; version: string; scope: object; locked: boolean;
-  idea?: string; hidden: boolean; center(): { x: number; y: number } | undefined;
+  idea?: string; idle: boolean; hidden: boolean; center(): { x: number; y: number } | undefined;
   work(action: WorkAction): void; edit(action: Extract<Proposal, { kind: 'edit' }>['action'], version: string): void;
   nodes: Node[]; pair: Pair; remember(pair: Pair): Promise<void>; remove(id: string): void;
   input: RefObject<HTMLInputElement | null>; add(): void; note(text: string): void;
@@ -61,6 +61,7 @@ function Reference({ image, crop, onCrop }: { image: Image; crop?: Box; onCrop(b
 
 export function GenerationPanel(props: Props) {
   const [open, setOpen] = useState(false);
+  const [verification, setVerification] = useState(false);
   const [options, setOptions] = useState<Options>();
   const [pair, setPair] = useState(props.pair);
   const [local, setLocal] = useState(false);
@@ -245,10 +246,35 @@ export function GenerationPanel(props: Props) {
   }
   const canRun = !!pair.reader && !!pair.writer && !loading && !busy && !props.saving;
   const waiting = busy || loading || props.saving;
+  useEffect(() => {
+    if (!props.idle || props.hidden || waiting || open || preview || proposal || current || message) return;
+    const held = new Set<string>();
+    function key(event: KeyboardEvent) {
+      const single = !held.size;
+      held.add(event.code || event.key);
+      if (!single || !textShortcut(event)) return;
+      if (event.target instanceof Element &&
+          event.target.closest('input,textarea,select,[contenteditable],[role="textbox"],[role="dialog"],dialog')) return;
+      if (document.querySelector('.eyes-shade,dialog[open]')) return;
+      event.preventDefault();
+      setLocal(true);
+      props.input.current?.focus();
+    }
+    function release(event: KeyboardEvent) { held.delete(event.code || event.key); }
+    function reset() { held.clear(); }
+    window.addEventListener('keydown', key);
+    window.addEventListener('keyup', release);
+    window.addEventListener('blur', reset);
+    return () => {
+      window.removeEventListener('keydown', key);
+      window.removeEventListener('keyup', release);
+      window.removeEventListener('blur', reset);
+    };
+  }, [props.idle, props.hidden, props.input, waiting, open, preview, proposal, current, message]);
   return <>
     <button className="eyes-picker" aria-expanded={open} onClick={() => {
       if (busy || loading) return;
-      if (!open) { close(); void discover(); }
+      if (!open) { close(); setVerification(false); void discover(); }
       if (open) close(); else setOpen(true);
     }}>理解 × 执行 {open ? '▴' : '▾'}</button>
     {open && <section className="eyes-generation">
@@ -259,19 +285,29 @@ export function GenerationPanel(props: Props) {
           setPair(next);
           void props.remember(next).catch(error => setMessage(operationError(error, '组合未保存，请重试')));
         }}/>}
-      <p>按住 {props.mac ? '⌘' : 'Ctrl'} 多选，点击输入框上方缩略图框选。最多 4 张，默认 1 稿。</p>
-      {!preview && <div className="eyes-row">
-        <button disabled={loading || busy || props.saving || props.locked} onClick={() => void act(async () => {
-          const ids = await props.onSamples(await request('samples'));
-          setCrops({ [ids[1]]: { left: 64, top: 64, width: 384, height: 384 } });
-          setMessage('已选 A 与 B 局部，C 留在画布。请先验证读图。');
-        })}>添加测试图</button>
-        <button disabled={!canRun || selection.length !== 2} onClick={() => void act(() => plan('verify', revision.current))}>验证读图</button>
-        {options?.writer.some(tool => tool.id === pair.writer && tool.status === '待验证') &&
-          <button disabled={!canRun} onClick={() => void act(() => plan('verify-image', revision.current))}>验证生图</button>}
-        <button className="eyes-primary" disabled={waiting || !hasText || selection.length > 4}
-          onClick={() => submit(undefined, true)}>预览需求</button>
-      </div>}
+      <p>{props.mac ? '⌘' : 'Ctrl'} 多选至多 4 张，点缩略图框选。默认 1 稿。</p>
+      {!loading && options && (!pair.reader || !pair.writer) && <p className="eyes-tool-help">
+        {!pair.writer ? '请安装并登录 Codex 后' : '请登录读图工具后'}重开此面板。
+      </p>}
+      {!preview && <>
+        <div className="eyes-row eyes-verification">
+          <button aria-expanded={verification} onClick={() => setVerification(!verification)}>
+            工具验证 {verification ? '▴' : '▾'}
+          </button>
+          <button className="eyes-primary" disabled={waiting || !hasText || selection.length > 4}
+            onClick={() => submit(undefined, true)}>预览需求</button>
+        </div>
+        {verification && <div className="eyes-row">
+          <button disabled={loading || busy || props.saving || props.locked} onClick={() => void act(async () => {
+            const ids = await props.onSamples(await request('samples'));
+            setCrops({ [ids[1]]: { left: 64, top: 64, width: 384, height: 384 } });
+            setMessage('已选 A 与 B 局部，C 留在画布。请先验证读图。');
+          })}>添加测试图</button>
+          <button disabled={!canRun || selection.length !== 2} onClick={() => void act(() => plan('verify', revision.current))}>验证读图</button>
+          {options?.writer.some(tool => tool.id === pair.writer && tool.status === '待验证') &&
+            <button disabled={!canRun} onClick={() => void act(() => plan('verify-image', revision.current))}>验证生图</button>}
+        </div>}
+      </>}
       <p role="status">{message || (busy ? '正在核对本机工具…' : '选中与框选仅在本机进行')}</p>
     </section>}
     <Candidates nodes={props.nodes} results={results} disabled={props.saving || busy || props.locked}
@@ -290,7 +326,7 @@ export function GenerationPanel(props: Props) {
       {!open && (preview || proposal || message || busy) && <section className="eyes-chat" data-collapsed={collapsed}>
         <header>
           <button aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
-            {preview ? '确认请求' : 'EYFO'} {collapsed ? '▴' : '▾'}
+            {preview ? '确认请求' : 'EYES'} {collapsed ? '▴' : '▾'}
           </button>
           {!busy && <button title="关闭对话" onClick={close}><X size={14}/></button>}
           {busy && confirming.current && <button onClick={() => {
@@ -355,8 +391,8 @@ export function GenerationPanel(props: Props) {
         })}
       </div>}
       <button title="添加图片" onClick={props.add}><ImagePlus size={18}/></button>
-      <button title="本地文字模式" aria-pressed={local} onClick={() => { close(); setLocal(!local); props.input.current?.focus(); }}><Type size={17}/></button>
-      <input ref={props.input} defaultValue={props.idea} maxLength={500} placeholder={local ? '输入文字，回车添加到画布…' : '描述想画的图，或让 EYFO 调整画布…'}
+      <button title="本地文字模式" aria-keyshortcuts="T" aria-pressed={local} onClick={() => { close(); setLocal(!local); props.input.current?.focus(); }}><Type size={17}/></button>
+      <input ref={props.input} defaultValue={props.idea} maxLength={500} placeholder={local ? '输入文字，回车添加到画布…' : '描述想画的图，或提出画布调整…'}
         onCompositionStart={() => ime.current.start()} onCompositionEnd={e => ime.current.end(e.timeStamp)}
         onChange={e => { setHasText(!!e.target.value.trim()); discard(); if (!busy) setMessage(''); setUtterance(''); }}
         onKeyDown={e => {

@@ -34,3 +34,9 @@ export function keyIntent(event: Pick<KeyboardEvent, 'metaKey' | 'ctrlKey' | 'sh
   if (event.isComposing || event.repeat || event.metaKey !== mac) return;
   return shortcut({ key: event.key, meta: event.metaKey, control: event.ctrlKey, shift: event.shiftKey, alt: event.altKey });
 }
+
+export function textShortcut(event: Pick<KeyboardEvent, 'key' | 'keyCode' | 'repeat' | 'isComposing' |
+  'defaultPrevented' | 'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey'>) {
+  return event.key.toLowerCase() === 't' && !event.defaultPrevented && !event.isComposing &&
+    event.keyCode !== 229 && !event.repeat && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+}
