@@ -1,3 +1,4 @@
+import { workDraftStore } from './work-drafts';
 import { desktopWorks } from './works';
 import { openLibrary } from './library';
 import { exportPng } from './export';
@@ -17,7 +18,7 @@ import { withSnapshotDigest } from '../../src/core/installedRuntimeRegistry';
 import { rendererFile } from '../../desktop/platform';
 import { handleLocalRead, sendJson, writeNdjson } from './local-api';
 import { canvasEdit, NewerBoard } from './project';
-import { worksPath, allowedRoute, candidateCommand, boardId, executionId, projectId, sessionHeader, staticType } from './routes';
+import { workDraftPath, worksPath, allowedRoute, candidateCommand, boardId, executionId, projectId, sessionHeader, staticType } from './routes';
 
 import { AuthorityError, guardCommand, parse, type Principal } from './authority/command-guard';
 import { digest } from './agents/store';
@@ -110,6 +111,7 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
     pluginRuntime: new PluginRuntimeHost({ installedModules: [], safeMode: true }).snapshot(),
   };
   const works = desktopWorks(workspace);
+  const drafts = library && await workDraftStore(workspace);
   let inspecting = false;
   let origin = '';
   const session = createSession(token, ttlMs);
@@ -171,6 +173,24 @@ export async function startAuthority(workspace: string, token: string, ttlMs?: n
     }
     if (url.pathname === '/api/eyes/library' && req.method === 'GET') return sendJson(res, await library.list());
     const { project, generation } = library.current;
+    if (url.pathname === workDraftPath) {
+      if (agent || !drafts) throw forbidden();
+      const input = req.method === 'POST' ? await scopedCommand(req, 2048) : undefined;
+      if (req.method === 'POST' && !input) throw forbidden();
+      const { sheet, ...command } = input ?? { sheet: url.searchParams.get('sheet') };
+      if (typeof sheet !== 'string') throw forbidden();
+      return library.run(sheet, false, async () => {
+        if (library.current.project !== project) throw forbidden();
+        const result = await drafts(library.activeProject, sheet, credential.active, async draft => {
+          const state = await works(sheet, credential.active, new URL(worksPath, origin));
+          if (Buffer.isBuffer(state) || !('poster' in state)) throw forbidden();
+          const work = state[draft.kind];
+          if (!work || work.readOnly || !('head' in work) || work.id !== draft.id || work.head !== draft.head ||
+            (draft.kind === 'poster' && !('selected' in work && work.selected))) throw forbidden();
+        }, input ? command : undefined);
+        return sendJson(res, result);
+      });
+    }
     if (req.method === 'GET' && (url.pathname === worksPath || url.pathname.startsWith(worksPath + '/'))) {
       const sheet = url.searchParams.get('sheet')!;
       return library.run(sheet, false, async () => {

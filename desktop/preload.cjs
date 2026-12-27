@@ -6,6 +6,18 @@ contextBridge.exposeInMainWorld('eyes', Object.freeze({
   reveal: name => ipcRenderer.invoke('eyes:reveal', name),
 }))
 
+// Only a boolean may cross this boundary, and only for a blocked close.
+ipcRenderer.on('eyes:flush-drafts', () => {
+  const reply = event => {
+    window.removeEventListener('eyes-drafts-ready', reply)
+    window.removeEventListener('eyes-drafts-failed', reply)
+    void ipcRenderer.invoke('eyes:drafts-flushed', event.type === 'eyes-drafts-ready')
+  }
+  window.addEventListener('eyes-drafts-ready', reply)
+  window.addEventListener('eyes-drafts-failed', reply)
+  window.dispatchEvent(new Event('eyes-flush-drafts'))
+})
+
 ipcRenderer.on('eyes:edit', (_event, command) => {
   if (!['undo', 'redo', 'selectAll', 'export'].includes(command)) return
   if (command !== 'export' && document.activeElement?.matches('input,textarea,[contenteditable=true]')) {

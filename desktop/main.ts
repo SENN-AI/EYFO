@@ -5,7 +5,7 @@ import { connectAuthority } from './session';
 import { writeFileSync } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
 import { publishOnce } from '../server/eyes/atomic-file';
-import { app, BrowserWindow, ipcMain, shell, screen, session, utilityProcess, type UtilityProcess } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, shell, screen, session, utilityProcess, type UtilityProcess } from 'electron';
 import { desktopPaths, hasIsolatedPath, serviceEnvironment, stopService } from './platform';
 import { allowedRoute, projectId, sessionHeader } from '../server/eyes/routes';
 
@@ -27,6 +27,9 @@ app.on('before-quit', event => {
   if (!child) return;
   event.preventDefault();
   if (quitting) return;
+  // Cmd+Q must take the same beforeunload path as clicking the close button.
+  // Keep the authority and token rotation live until the window actually closes.
+  if (!failed && window && !window.isDestroyed()) return window.close();
   quitting = true;
   stopRotation?.();
   stopService(child);
@@ -134,6 +137,28 @@ async function start() {
     return !quitting && !contents.isDestroyed() && event.sender === contents
       && event.senderFrame === contents.mainFrame && event.senderFrame.url === home;
   }
+  let closingWindow = false;
+  let awaitingDrafts = false;
+  window.on('close', () => { closingWindow = true; });
+  contents.on('will-prevent-unload', () => {
+    // A blocked reload must never turn into a request to quit the app.
+    if (!closingWindow) return;
+    closingWindow = false;
+    if (awaitingDrafts || quitting) return;
+    awaitingDrafts = true;
+    contents.send('eyes:flush-drafts');
+  });
+  ipcMain.handle('eyes:drafts-flushed', (event, ok) => {
+    if (!awaitingDrafts || !trusted(event) || !window || typeof ok !== 'boolean') return;
+    awaitingDrafts = false;
+    // Recheck beforeunload in case another keystroke arrived during the round trip.
+    if (ok) return window.close();
+    const choice = dialog.showMessageBoxSync(window, {
+      type: 'warning', message: '草稿未能写入本机，退出可能丢失修改。',
+      buttons: ['返回重试', '仍然退出'], defaultId: 0, cancelId: 0,
+    });
+    if (choice === 1) window.destroy();
+  });
   ipcMain.handle('eyes:reveal', async (event, name) => {
     if (!trusted(event)) throw new Error('Forbidden');
     const file = exportFile(paths.workspace, name);

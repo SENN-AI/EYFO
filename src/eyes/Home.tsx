@@ -1,6 +1,8 @@
+import { PanelPrint } from './PanelPrint';
 import { useRef, useState } from 'react';
-import { ArrowUp, Folder, FolderOpen, House, Images, LayoutGrid, Plus, Search, SlidersHorizontal, X } from 'lucide-react';
+import { ArrowUp, Folder, FolderOpen, House, Images, Plus, Search, SlidersHorizontal, X } from 'lucide-react';
 import type { BoardSnapshot } from '../core/types';
+import { Moonrise } from './Moonrise';
 import { compositionGuard } from './input';
 import type { Sheet } from './workbench';
 
@@ -27,8 +29,8 @@ export function Tabs({ home, active, projects, go, onHome }: {
 
 const pages = [['首页', House], ['项目', Folder], ['资产', Images], ['模板与偏好', SlidersHorizontal]] as const;
 
-export function Home({ projects, active, board, go, add, onWorks }: {
-  projects: Sheet[]; active: Sheet; board: BoardSnapshot; go: Navigate; add(): void; onWorks(): void;
+export function Home({ projects, active, board, go, add, onWorks, locate }: {
+  projects: Sheet[]; active: Sheet; board: BoardSnapshot; go: Navigate; add(): void; onWorks(): void; locate(id: string): void;
 }) {
   const [page, setPage] = useState('首页');
   const [search, setSearch] = useState('');
@@ -42,27 +44,43 @@ export function Home({ projects, active, board, go, add, onWorks }: {
     <div className="eyes-library"><div>
       {page === '首页' && <>
         <div className="eyes-start">
-          <button className="eyes-dots" onClick={() => go('newProject')}><i><Plus size={28}/></i>新建画布创作</button>
-          <button onClick={add}><FolderOpen size={28} strokeWidth={1.4}/>打开 / 导入本地素材</button>
+          <button className="eyes-dots" onClick={() => go('newProject')}>
+            <Moonrise border/><i><Plus size={27} strokeWidth={1.8}/></i><span>新建画布创作</span>
+          </button>
+          <button onClick={add}><i><FolderOpen size={26} strokeWidth={1.45}/></i>导入图片到当前画布</button>
         </div>
         <div className="eyes-idea">
-          <button title="添加图片" onClick={add}><Plus size={18}/></button>
+          <button title="导入图片到当前画布" onClick={add}><Plus size={18}/></button>
           <input ref={field} placeholder="说出你的创意…" maxLength={500}
             onCompositionStart={() => ime.current.start()} onCompositionEnd={e => ime.current.end(e.timeStamp)}
             onKeyDown={e => { if (ime.current.submit(e.nativeEvent)) { e.preventDefault(); create(); } }}/>
           <button className="eyes-primary" title="带着创意新建画布" onClick={create}><ArrowUp size={18}/></button>
         </div>
       </>}
-      {page === '资产' ? <><h2>{active.name} · 当前画布资产</h2><div className="eyes-grid">
-          {board.blocks.filter(b => b.data.assetId).map(a => <button key={a.blockId} onClick={() => go('open', active.id)}>
-            <img src={a.data.previewUrl} alt={a.data.title}/>{a.data.title}</button>)}
-          <button onClick={add}><Plus size={20}/>导入素材</button></div></> : <>
+      {page === '资产' ? <>
+        <h2>{active.name} · 当前画布资产</h2>
+        <div className="eyes-asset-library">
+          {board.blocks.filter(b => b.data.assetId).map(a =>
+            <button key={a.blockId} title="在画布中定位" onClick={() => locate(a.blockId)}>
+              <img src={board.assets.find(asset => asset.assetId === a.data.assetId)?.previewUrl ?? a.data.previewUrl} alt={a.data.title}/><span>{a.data.title}</span>
+            </button>)}
+          <button className="eyes-import" onClick={add}>
+            <PanelPrint kind="assets"/><span><Plus size={18}/>导入图片到当前画布</span>
+          </button>
+        </div>
+      </> : <>
           <header><h2>{page === '首页' ? '最近项目' : '项目'}</h2>
             <label><Search size={15}/><input type="search" placeholder="搜索项目" value={search} onChange={e => setSearch(e.target.value)}/></label>
           </header>
           <div className="eyes-grid">{matches.map(sheet => <button key={sheet.id} onClick={() => go('open', sheet.id)}>
             <div className="eyes-dots">{sheet.id === active.id && board.assets.length
-              ? <img src={board.assets.at(-1)?.previewUrl} alt=""/> : <LayoutGrid size={23} strokeWidth={1.3}/>}</div>
+              ? <img src={board.assets.at(-1)?.previewUrl} alt=""/> : (
+                <svg aria-hidden="true" width="42" height="44" viewBox="0 0 42 44" fill="none" stroke="currentColor">
+                  <rect x="6" y="7" width="25" height="31" rx="3" transform="rotate(-12 18 22)"/>
+                  <rect x="11" y="6" width="25" height="32" rx="3" fill="var(--surface)"/>
+                  <path d="M16 28h15m-15-3 5-5 3 3 2-2 5 4"/><circle cx="26" cy="16" r="2" fill="currentColor"/>
+                </svg>
+              )}</div>
             <b>{sheet.name}</b><small>{new Date(sheet.updated).toLocaleDateString('zh-CN')}</small>
           </button>)}</div>
           {!matches.length && <p>没有匹配的项目</p>}

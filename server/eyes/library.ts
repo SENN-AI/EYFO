@@ -47,6 +47,7 @@ export async function openLibrary(root: string, runtime?: (workspace: string) =>
   }
 
   return {
+    get activeProject() { return state.sheets.find(s => s.id === state.active)!.project; },
     list, get current() { return current; },
     async run<T>(id: unknown, readOnly: boolean, fn: () => Promise<T>) {
       if ((switching && !readOnly) || (id ?? 'first') !== state.active) throw new Error('Inactive sheet');

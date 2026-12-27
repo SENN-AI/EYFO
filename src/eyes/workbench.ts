@@ -35,7 +35,7 @@ export function operationError(error: unknown, fallback: string) {
   return error instanceof StorageFull || error instanceof PublicationPending ? error.message : fallback;
 }
 
-export const noWriter = '生图工具不可用，请检查本机 Codex 安装和登录，或点 T 添加本地文字。';
+export const noWriter = '生图工具不可用，请检查本机 Codex 安装和登录，或点击 T 图标添加本地文字。';
 
 export async function post(route: string, payload: object) {
   const response = await fetch('/api/eyes/' + route, {
