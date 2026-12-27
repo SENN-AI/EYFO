@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { finishRegistration, inspectPublished, publishOnce } from './atomic-file';
 import { AuthorityError } from './authority/command-guard';
@@ -23,7 +24,7 @@ const stale = () => new AuthorityError('stale_version', '草稿已变化，请�
 // Announce before checking for other writers. Two live contenders cannot both
 // pass this check while holding their own marker. A crash leaves only an empty
 // directory, never a shared lock that a later writer must break or take over.
-function reserve(directory: string, scope: string, checkDirectory: () => void) {
+async function reserve(directory: string, scope: string, checkDirectory: () => void) {
   const prefix = '.' + scope + '.writer-';
   const name = prefix + process.pid + '-' + randomUUID();
   const path = join(directory, name);
@@ -34,7 +35,7 @@ function reserve(directory: string, scope: string, checkDirectory: () => void) {
     owned();
     rmdirSync(path);
   };
-  try {
+  const contender = () => {
     for (const entry of readdirSync(directory)) {
       if (entry === name || !entry.startsWith(prefix)) continue;
       const pid = /^([1-9]\d{0,9})-/.exec(entry.slice(prefix.length))?.[1];
@@ -44,7 +45,19 @@ function reserve(directory: string, scope: string, checkDirectory: () => void) {
         if ((error as NodeJS.ErrnoException).code === 'ESRCH') continue;
         throw error;
       }
-      throw stale();
+      return entry;
+    }
+  };
+  try {
+    const other = contender();
+    if (other) {
+      // Simultaneous arrivals can see each other. Only one waits briefly
+      // for the other to back off. Priority alone never grants ownership.
+      if (name > other) throw stale();
+      await delay(12);
+      checkDirectory();
+      owned();
+      if (contender()) throw stale();
     }
     return release;
   } catch (error) {
@@ -87,7 +100,10 @@ export async function workDraftStore(workspace: string) {
       }
       pinned ??= bindDirectory(directory);
       guard();
-      if (change) release = reserve(directory, scope, () => { parent(); pinned!(); });
+      if (change) {
+        release = await reserve(directory, scope, () => { parent(); pinned!(); });
+        guard();
+      }
       const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
       function same(path: string, owner?: BigIntStats) {
         const current = lstatSync(path, { bigint: true, throwIfNoEntry: false });
