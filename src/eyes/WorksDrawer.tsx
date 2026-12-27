@@ -24,7 +24,7 @@ export function WorksDrawer({ scope, reveal }: { scope: Scope; reveal?: (name: s
   const [error, setError] = useState('');
   const field = useRef<HTMLInputElement>(null);
   const staleCopy = useRef<HTMLInputElement>(null);
-  const retryButton = useRef<HTMLButtonElement>(null);
+  const reloadButton = useRef<HTMLButtonElement>(null);
   const alert = useRef<HTMLSpanElement>(null);
   const [file, setFile] = useState('');
   const [settings, configure] = useState({ slots: 4, feedback: true, ratio: '1:1' as Ratio });
@@ -78,7 +78,7 @@ export function WorksDrawer({ scope, reveal }: { scope: Scope; reveal?: (name: s
   useLayoutEffect(() => {
     if (error) alert.current?.scrollIntoView({ block: 'nearest' });
     else if (staleCopy.current) staleCopy.current.scrollIntoView({ block: 'center' });
-    else if (retryButton.current) retryButton.current.scrollIntoView({ block: 'nearest' });
+    else if (reloadButton.current) reloadButton.current.scrollIntoView({ block: 'nearest' });
     else if (dirty) field.current?.scrollIntoView({ block: 'nearest' });
   }, [dirty, error, library, conflict, retry, retryClear]);
   function diagram(change = {}) {
@@ -168,7 +168,11 @@ export function WorksDrawer({ scope, reveal }: { scope: Scope; reveal?: (name: s
       </>}
     </>}
     {retry && <div className="work-row">
-      <button ref={retryButton} className="eyes-primary" onClick={() => update(draft)}>重试保存草稿</button>
+      <button className="eyes-primary" onClick={() => update(draft)}>重试保存草稿</button>
+    </div>}
+    {draft && (retry || retryClear) && <div role="alert">
+      <small>{sheet.reloadFailed ? '重新读取失败，已保留本窗口文字。' : '若其他窗口改过草稿，可先复制这里的文字。'}</small>
+      <button ref={reloadButton} onClick={() => void sheet.restore(draft)}>放弃本窗口改动并重新读取</button>
     </div>}
     {busy && <small role="status">正在处理本地作品…</small>}
     {error && <span ref={alert} role="alert">{error}</span>}

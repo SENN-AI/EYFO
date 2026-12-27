@@ -72,3 +72,56 @@ export async function verifyDraftStage(page, stage) {
     assert.equal(await page.evaluate(() => document.querySelector('.eyes-rail [title="模板与偏好"]').dataset.draft), 'false')
   }
 }
+
+// Two tabs of the same isolated fixture. Start with a fresh project.
+export async function verifyDraftConflict(page, peer) {
+  await verifyDraftStage(page, 1)
+  const field = '.work-edit input'
+  const click = name => page.click('loc=role:button[name="' + name + '"]')
+  const status = (tab, text) => tab.waitForFunction(text =>
+    document.querySelector('.eyes-drawer header small')?.textContent === text, text, { timeout: 5000 })
+  const read = async tab => {
+    await tab.waitForSelector(field, { timeout: 5000 })
+    return tab.evaluate(() => document.querySelector('.work-edit input').value)
+  }
+  const openPeer = async () => {
+    await peer.goto(await page.url())
+    await peer.waitForSelector('.eyes-desk[data-ready=true]', { timeout: 5000 })
+    await peer.click('.eyes-rail [title="模板与偏好"]')
+    await status(peer, '已恢复草稿')
+    return read(peer)
+  }
+  assert.equal(await openPeer(), '山谷')
+  for (const cancel of [false, true]) {
+    const width = cancel ? 640 : 1280
+    await page.cdp('Emulation.setDeviceMetricsOverride', {
+      width, height: cancel ? 420 : 800, deviceScaleFactor: 1, mobile: false,
+    })
+    const other = '另一窗口 ' + width
+    await peer.fill(field, other)
+    await status(peer, '草稿已存本机')
+    await page.fill(field, '本窗口未存')
+    await status(page, '草稿保存失败')
+    if (cancel) {
+      await click('重试保存草稿')
+      await status(page, '草稿保存失败')
+      await click('取消')
+      await status(page, '草稿清理失败')
+    }
+    assert.equal(await read(page), '本窗口未存')
+    assert.equal(await page.evaluate(() => {
+      const button = document.querySelector('.eyes-works [role=alert] button')
+      const box = button.getBoundingClientRect()
+      return button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2))
+    }), true)
+    await click('放弃本窗口改动并重新读取')
+    await status(page, '已恢复草稿')
+    assert.equal(await read(page), other)
+    assert.equal(await openPeer(), other)
+  }
+  await page.fill(field, '继续编辑')
+  await status(page, '草稿已存本机')
+  assert.equal(await openPeer(), '继续编辑')
+  await page.click('[title="新建画布"]')
+  await page.waitForSelector('.eyes-boards button:nth-child(2)[aria-pressed=true]', { timeout: 5000 })
+}

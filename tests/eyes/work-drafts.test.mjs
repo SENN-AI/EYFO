@@ -4,6 +4,7 @@ import { link, lstat, mkdir, readFile, readdir, rename, symlink, unlink } from '
 import { join } from 'node:path'
 import test from 'node:test'
 import { boardId, projectId, workDraftPath, worksPath } from '../../server/eyes/routes.ts'
+import { workDraftStore } from '../../server/eyes/work-drafts.ts'
 import { draftFixture } from './work-draft-fixture.mjs'
 
 const empty = { revision: null, draft: null }
@@ -146,4 +147,25 @@ test('strict scope, no copy in errors, redirected directory and linked targets r
   await f.read(403)
   await f.write(command(null, first.revision), 403)
   assert.deepEqual(await readdir(outside), [])
+})
+
+test('a second authority cannot save or discard a reserved revision, even during first-draft validation', async t => {
+  const f = await setup(t)
+  const { infographic: { id, head } } = await f.works(info)
+  const first = command({ kind: 'infographic', id, head, text: '窗口一' })
+  const peer = command({ ...first.draft, text: '窗口二' })
+  const store = await workDraftStore(f.workspace)
+  const saved = await store('first', 'first', () => true, async value => {
+    assert.deepEqual(value, first.draft)
+    // The fixture serves writes in another process sharing this workspace.
+    assert.equal((await f.write(peer, 403)).code, 'stale_version')
+    assert.equal((await f.write(command(null), 403)).code, 'stale_version')
+  }, { projectId, boardId, ...first })
+  assert.deepEqual(saved, { revision: first.revision })
+  assert.deepEqual(await f.read(), { revision: first.revision, draft: first.draft })
+  await f.write({ ...peer, previous: first.revision })
+  await f.write(command(null, first.revision), 403)
+  assert.deepEqual(await f.read(), { revision: peer.revision, draft: peer.draft })
+  await f.write(command(null, peer.revision))
+  assert.deepEqual(await readdir(f.folder), [])
 })

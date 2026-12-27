@@ -34,6 +34,7 @@ async function read(scope: Scope): Promise<Receipt> {
 class SheetDraft {
   status: Status = '加载草稿中';
   savingWork?: Promise<void>;
+  reloadFailed = false;
   private revision: string | null = null;
   private pending?: Promise<void>;
   private clearing?: WorkDraft;
@@ -50,23 +51,36 @@ class SheetDraft {
   }
 
   get protected() {
-    return !!this.pending || !!this.savingWork || this.status === '草稿保存失败' || this.status === '草稿清理失败';
+    return !!this.pending || !!this.savingWork || this.status === '草稿保存失败' || this.status === '草稿清理失败' ||
+      (this.status === '加载草稿中' && !!this.draft);
   }
 
-  async restore() {
+  // A failed edit can only be discarded by its own explicit reload action.
+  // Keep it protected until the other window's version has actually arrived.
+  async restore(discard?: WorkDraft) {
+    if (this.pending || this.savingWork || this.draft !== discard) return;
+    const previous = this.status;
+    if (discard && previous !== '草稿保存失败' && previous !== '草稿清理失败') return;
+    this.reloadFailed = false;
     this.status = '加载草稿中';
     this.notify();
     try {
       const { revision, draft } = await read(this.scope);
+      if (!this.replace(discard, draft ?? undefined)) return;
       this.revision = revision;
-      this.replace(undefined, draft ?? undefined);
+      this.clearing = undefined;
+      this.uncertain = undefined;
       this.status = draft ? '已恢复草稿' : '';
-    } catch { this.status = '草稿读取失败'; }
+    } catch {
+      this.reloadFailed = !!discard;
+      this.status = discard ? previous : '草稿读取失败';
+    }
     this.notify();
   }
 
   edit(expected: WorkDraft | undefined, next?: WorkDraft) {
-    if (!this.replace(expected, next)) return;
+    if (this.status === '加载草稿中' || !this.replace(expected, next)) return;
+    this.reloadFailed = false;
     this.clearing = next ? undefined : expected;
     this.status = next ? '草稿保存中' : '草稿清理中';
     this.pending ??= this.drain();
